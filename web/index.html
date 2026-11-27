@@ -150,7 +150,7 @@
   <pre id="log"></pre>
 </div>
 <script type="module">
-import { createKernel } from "/unkernel/web.mjs";
+import { createKernel, formatProfile } from "/unkernel/web.mjs";
 
 const params = new URLSearchParams(location.search);
 const enableUiDiag = params.get("uidiag") === "1";
@@ -255,9 +255,10 @@ if (profile.width && profile.height) {
 }
 
 const frames = Number(params.get("frames") ?? 0); // 0 = continuous interactive
-const defaultCpus = Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+const defaultCpus = isMobileDevice ? 2 : Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
 const cpus = Number(params.get("cpus") || defaultCpus);
 const targetFps = params.has("fps") ? Number(params.get("fps")) : 60;
+const audioRate = params.get("arate") || "";
 const persist = params.get("persist") !== "0";
 const clearCache = params.get("clearcache") === "1";
 const tapl = params.get("tapl") || "";
@@ -284,6 +285,7 @@ for (const n of [
 ]) exts[n] = gl.getExtension(n);
 
 const glObjs = { tex: new Map(), buf: new Map(), prog: new Map(), sh: new Map(), loc: new Map(), fb: new Map(), rb: new Map(), vao: new Map() };
+const bufShadow = new Map();
 const locName = new Map();
 const fbColorTex = new Map();
 const unitTex = new Array(16).fill(0);
@@ -350,22 +352,15 @@ function glBindBuf(tgt, id) {
   let h = glObjs.buf.get(key);
   if (h === undefined) {
     h = gl.createBuffer();
-    const ocls = cls === "e" ? "a" : "e";
-    const sib = glObjs.buf.get(`${id}:${ocls}`);
-    if (sib) {
-      const sibTgt = cls === "e" ? 0x8892 : 0x8893;
-      gl.bindBuffer(sibTgt, sib);
-      const size = gl.getBufferParameter(sibTgt, gl.BUFFER_SIZE);
-      if (size > 0) {
-        const bytes = new Uint8Array(size);
-        gl.getBufferSubData(sibTgt, 0, bytes);
-        gl.bindBuffer(tgt, h);
-        gl.bufferData(tgt, bytes, gl.STATIC_DRAW);
-      }
-    }
     glObjs.buf.set(key, h);
+    gl.bindBuffer(tgt, h);
+    const bytes = bufShadow.get(id);
+    if (bytes && bytes.byteLength > 0) {
+      gl.bufferData(tgt, bytes, gl.STATIC_DRAW);
+    }
+  } else {
+    gl.bindBuffer(tgt, h);
   }
-  gl.bindBuffer(tgt, h);
   if (tgt === 0x8892) curAB = id; else curEB = id;
 }
 
@@ -378,7 +373,7 @@ function glDispatch(op, x, fv, pay) {
     case 4: for (const id of glIds(pay)) glObjs.rb.set(id, gl.createRenderbuffer()); return; // GEN_RB
     case 5: for (const id of glIds(pay)) glObjs.vao.set(id, gl.createVertexArray()); return; // GEN_VAO
     case 6: for (const id of glIds(pay)) { gl.deleteTexture(glObjs.tex.get(id)); glObjs.tex.delete(id); } return; // DEL_TEX
-    case 7: for (const id of glIds(pay)) { for (const c of ["a", "e"]) { gl.deleteBuffer(glObjs.buf.get(`${id}:${c}`)); glObjs.buf.delete(`${id}:${c}`); } glObjs.buf.delete(id); } return; // DEL_BUF
+    case 7: for (const id of glIds(pay)) { for (const c of ["a", "e"]) { gl.deleteBuffer(glObjs.buf.get(`${id}:${c}`)); glObjs.buf.delete(`${id}:${c}`); } glObjs.buf.delete(id); bufShadow.delete(id); } return; // DEL_BUF
     case 8: for (const id of glIds(pay)) { gl.deleteFramebuffer(glObjs.fb.get(id)); glObjs.fb.delete(id); } return; // DEL_FB
     case 9: for (const id of glIds(pay)) { gl.deleteRenderbuffer(glObjs.rb.get(id)); glObjs.rb.delete(id); } return; // DEL_RB
     case 10: for (const id of glIds(pay)) { gl.deleteVertexArray(glObjs.vao.get(id)); glObjs.vao.delete(id); } return; // DEL_VAO
@@ -421,24 +416,39 @@ function glDispatch(op, x, fv, pay) {
       return;
     case 24: actUnit = x[0] - 0x84c0; gl.activeTexture(x[0]); return; // ACTIVE_TEX
     case 25: glBindBuf(x[0], x[1]); return; // BIND_BUF
-    case 26: case 27: { // BUF_DATA / BUF_SUB_DATA
+    case 26: case 27: { // BUF_DATA / BUF_SUB_DATA (CPU-side shadow avoids GPU readbacks)
       const tgt = x[0];
       const gid = tgt === 0x8892 ? curAB : curEB;
-      const sib = gid ? glObjs.buf.get(`${gid}:${tgt === 0x8892 ? "e" : "a"}`) : undefined;
+      const ocls = tgt === 0x8892 ? "e" : "a";
+      const sib = gid ? glObjs.buf.get(`${gid}:${ocls}`) : undefined;
+      const otgt = tgt === 0x8892 ? 0x8893 : 0x8892;
+      const prevOid = tgt === 0x8892 ? curEB : curAB;
+      const prevOh = prevOid ? (glObjs.buf.get(`${prevOid}:${ocls}`) ?? null) : null;
       if (op === 26) {
         const arg = pay.byteLength ? pay : x[1];
         gl.bufferData(tgt, arg, x[2]);
+        if (gid) {
+          if (pay.byteLength) {
+            const copy = new Uint8Array(pay.byteLength);
+            copy.set(pay);
+            bufShadow.set(gid, copy);
+          } else if (x[1] > 0) {
+            bufShadow.set(gid, new Uint8Array(x[1]));
+          } else {
+            bufShadow.delete(gid);
+          }
+        }
         if (sib) {
-          const otgt = tgt === 0x8892 ? 0x8893 : 0x8892;
-          const prev = gl.getParameter(otgt === 0x8893 ? gl.ELEMENT_ARRAY_BUFFER_BINDING : gl.ARRAY_BUFFER_BINDING);
-          gl.bindBuffer(otgt, sib); gl.bufferData(otgt, arg, x[2]); gl.bindBuffer(otgt, prev);
+          gl.bindBuffer(otgt, sib); gl.bufferData(otgt, arg, x[2]); gl.bindBuffer(otgt, prevOh);
         }
       } else {
         gl.bufferSubData(tgt, x[1], pay);
+        if (gid && pay.byteLength) {
+          const sh = bufShadow.get(gid);
+          if (sh && x[1] + pay.byteLength <= sh.byteLength) sh.set(pay, x[1]);
+        }
         if (sib) {
-          const otgt = tgt === 0x8892 ? 0x8893 : 0x8892;
-          const prev = gl.getParameter(otgt === 0x8893 ? gl.ELEMENT_ARRAY_BUFFER_BINDING : gl.ARRAY_BUFFER_BINDING);
-          gl.bindBuffer(otgt, sib); gl.bufferSubData(otgt, x[1], pay); gl.bindBuffer(otgt, prev);
+          gl.bindBuffer(otgt, sib); gl.bufferSubData(otgt, x[1], pay); gl.bindBuffer(otgt, prevOh);
         }
       }
       return;
@@ -672,12 +682,15 @@ async function handleGlesConn(conn) {
   log("[vsock:5000] GLES closed");
 }
 
+const activeNetSockets = new Set();
+
 async function handleNetConn(conn) {
   netStats.conns++;
   const reader = conn.readable.getReader();
   const writer = conn.writable.getWriter();
   let hdr = new Uint8Array(0);
   let ws = null;
+  let sockEntry = null;
   try {
     while (hdr.length < 2) {
       const { value, done } = await reader.read();
@@ -694,27 +707,32 @@ async function handleNetConn(conn) {
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${wsProto}//${location.host}/tcp/${port}`);
     ws.binaryType = "arraybuffer";
+    sockEntry = { ws, lastActive: performance.now() };
+    activeNetSockets.add(sockEntry);
     await new Promise((resolve, reject) => {
       ws.onopen = resolve;
       ws.onerror = () => reject(new Error(`ws /tcp/${port} error`));
     });
     let writeChain = Promise.resolve();
     ws.onmessage = (ev) => {
+      sockEntry.lastActive = performance.now();
       const chunk = new Uint8Array(ev.data);
       netStats.rxBytes += chunk.length;
       writeChain = writeChain.then(() => writer.write(chunk)).catch(() => {});
     };
     ws.onclose = () => { writeChain.finally(() => writer.close().catch(() => {})); };
-    if (rest.length > 0) { netStats.txBytes += rest.length; ws.send(rest); }
+    if (rest.length > 0) { sockEntry.lastActive = performance.now(); netStats.txBytes += rest.length; ws.send(rest); }
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      sockEntry.lastActive = performance.now();
       netStats.txBytes += value.length;
       if (ws.readyState === WebSocket.OPEN) ws.send(value);
     }
   } catch (err) {
     log(`[vsock:5001] err: ${err}`);
   } finally {
+    if (sockEntry) activeNetSockets.delete(sockEntry);
     try { ws?.close(); } catch {}
     try { reader.releaseLock(); } catch {}
     try { writer.close().catch(() => {}); } catch {}
@@ -759,6 +777,13 @@ function syncBackgroundState(hidden) {
     }
   } else {
     nextAudioTime = 0;
+    // Close stale idle WebSockets (>10s quiet) so Mono opens a fresh TLS connection instead of hitting EOF
+    const now = performance.now();
+    for (const s of activeNetSockets) {
+      if (now - s.lastActive > 10000) {
+        try { s.ws.close(); } catch {}
+      }
+    }
     sendInput(8);
     if (audioCtx && audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
@@ -1061,6 +1086,7 @@ setInterval(() => {
       : `booting: ${bootStageText} (${((now - pageT0) / 1000).toFixed(1)}s)`;
     return;
   }
+  if (glStats.swaps > 0 && document.body.classList.contains("panel-hidden")) return;
   const vs = window.__UNAPK?.vm?.stats?.();
   const vmInfo = vs ? `cpus=${vs.cpus}  jit=${vs.jit?.enabled ? vs.jit.compiled : "off"}  glMs=${glMsPerFrame.toFixed(1)}` : "";
   hudEl.textContent =
@@ -1163,6 +1189,7 @@ try {
     cpus,
     memoryMiB,
     disks,
+    profile: params.get("profile") === "1" ? true : undefined,
     log: (m) => log(`[vm] ${m}`),
     onDiskError: (index, err) => {
       const msg = `disk #${index} error: ${err?.message || err}`;
@@ -1201,6 +1228,7 @@ try {
   state.ready = true;
   window.__UNAPK.vm = vm;
   window.__UNAPK.sync = () => vm.sync();
+  window.__UNAPK.profile = async () => formatProfile(await vm.profile(), 25);
   document.getElementById("btn-sync").onclick = async () => {
     const ok = await vm.sync();
     log(`[sync] ${ok ? "flushed to IndexedDB" : "timeout"}`);
@@ -1237,6 +1265,7 @@ try {
     `UNAPK_W=${dispW}`,
     `UNAPK_H=${dispH}`,
     `UNAPK_FPS=${Number.isFinite(targetFps) ? targetFps : 60}`,
+    audioRate ? `UNAPK_ARATE=${audioRate}` : "",
     profile.tbProbe ? "UNAPK_TB_PROBE=1" : "",
     enableUiDiag ? "UNAPK_UIDIAG=1" : "",
     `NFRAMES=${frames}`,

@@ -23,6 +23,8 @@ extern ssize_t write(int fd, const void *buf, size_t count);
 extern int close(int fd);
 extern int clock_gettime(int clk_id, struct timespec *tp);
 extern int usleep(unsigned int usec);
+extern long sysconf(int name);
+extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
 extern int pthread_mutex_init(void *m, const void *attr);
 extern int pthread_mutex_lock(void *m);
 extern int pthread_mutex_unlock(void *m);
@@ -177,11 +179,15 @@ struct sockaddr_vm_sl {
     uint8_t svm_zero[3];
 };
 
-/* ---- Player state ---- */
+/* ---- Player state (hardware-style fixed DMA ring + burst TX) ---- */
 #define BQ_CAP 16
+#define BQ_INLINE_MAX 4096
+#define AUDIO_BURST_BYTES 8192 /* 2048 frames @ 48kHz stereo 16-bit = 42.7ms */
+
 typedef struct {
-    uint8_t *data;
+    uint8_t *heap_data;
     uint32_t size;
+    uint8_t inline_data[BQ_INLINE_MAX];
 } BqBuf;
 
 typedef struct PlayerObj {
@@ -206,6 +212,7 @@ typedef struct PlayerObj {
     uint64_t mtx[8];
     uint64_t cond[8];
     pthread_t tid;
+    uint8_t tx_pkt[12 + 32768];
 } PlayerObj;
 
 typedef struct EngineObj {
@@ -259,67 +266,98 @@ static void open_audio_vsock(PlayerObj *pl) {
 
 static void *audio_pump_thread(void *arg) {
     PlayerObj *pl = (PlayerObj *)arg;
+    /* Pin audio pump to CPU 1 on SMP so UnityMain keeps CPU 0 JIT cache warm */
+    long ncpu = sysconf(84); /* _SC_NPROCESSORS_ONLN */
+    if (ncpu >= 2) {
+        unsigned long mask = 1UL << 1;
+        sched_setaffinity(0, sizeof(mask), &mask);
+    }
     open_audio_vsock(pl);
     uint64_t next_us = mono_us();
     uint64_t total_chunks = 0;
+    uint32_t burst_bytes = 0;
 
     for (;;) {
         pthread_mutex_lock(pl->mtx);
         while (pl->alive && (pl->play_state != SL_PLAYSTATE_PLAYING || pl->q_count == 0)) {
             pthread_cond_wait(pl->cond, pl->mtx);
             next_us = mono_us();
+            burst_bytes = 0;
         }
         if (!pl->alive) {
             pthread_mutex_unlock(pl->mtx);
             break;
         }
-        BqBuf b = pl->q[pl->q_head];
-        pl->q_head = (pl->q_head + 1) % BQ_CAP;
-        pl->q_count--;
-        pl->played_index++;
-        slAndroidSimpleBufferQueueCallback cb = pl->bq_cb;
-        void *ctx = pl->bq_ctx;
+        BqBuf *slot = &pl->q[pl->q_head];
+        uint32_t sz = slot->size;
+        uint8_t *heap = slot->heap_data;
+        slot->heap_data = NULL;
+        const uint8_t *src = heap ? heap : slot->inline_data;
         uint32_t rate = pl->sample_rate ? pl->sample_rate : 48000;
         uint16_t ch = pl->channels ? pl->channels : 2;
         uint16_t bits = pl->bits ? pl->bits : 16;
+        slAndroidSimpleBufferQueueCallback cb = pl->bq_cb;
+        void *ctx = pl->bq_ctx;
+        if (burst_bytes + sz <= sizeof(pl->tx_pkt) - 12) {
+            memcpy(pl->tx_pkt + 12 + burst_bytes, src, sz);
+            burst_bytes += sz;
+        } else if (pl->vsock_fd >= 0 && burst_bytes > 0) {
+            memcpy(pl->tx_pkt + 0, &rate, 4);
+            memcpy(pl->tx_pkt + 4, &ch, 2);
+            memcpy(pl->tx_pkt + 6, &bits, 2);
+            memcpy(pl->tx_pkt + 8, &burst_bytes, 4);
+            if (vsock_write_all(pl->vsock_fd, pl->tx_pkt, 12 + burst_bytes) != 0) {
+                close(pl->vsock_fd);
+                pl->vsock_fd = -1;
+            }
+            burst_bytes = 0;
+            if (sz <= sizeof(pl->tx_pkt) - 12) {
+                memcpy(pl->tx_pkt + 12, src, sz);
+                burst_bytes = sz;
+            }
+        }
+        pl->q_head = (pl->q_head + 1) % BQ_CAP;
+        pl->q_count--;
+        pl->played_index++;
         pthread_mutex_unlock(pl->mtx);
+
+        if (heap) free(heap);
 
         uint32_t bpf = (uint32_t)ch * ((uint32_t)bits / 8u);
         if (bpf == 0) bpf = 4;
-        uint32_t frames = b.size / bpf;
+        uint32_t frames = sz / bpf;
         uint64_t dur_us = ((uint64_t)frames * 1000000ULL) / (uint64_t)rate;
         if (dur_us < 2000) dur_us = 2000;
         if (dur_us > 100000) dur_us = 100000;
         pl->pos_ms += (uint32_t)(dur_us / 1000ULL);
-
-        if (pl->vsock_fd >= 0 && b.data && b.size > 0) {
-            uint8_t hdr[12];
-            memcpy(hdr + 0, &rate, 4);
-            memcpy(hdr + 4, &ch, 2);
-            memcpy(hdr + 6, &bits, 2);
-            memcpy(hdr + 8, &b.size, 4);
-            if (vsock_write_all(pl->vsock_fd, hdr, 12) != 0 ||
-                vsock_write_all(pl->vsock_fd, b.data, b.size) != 0) {
-                close(pl->vsock_fd);
-                pl->vsock_fd = -1;
-            }
-        }
-        if (b.data) free(b.data);
+        next_us += dur_us;
         total_chunks++;
         if (total_chunks == 1 || total_chunks == 50) {
             dprintf(2, "[sles] pumped chunk #%lu (%uB, %u frames, %luus)\n",
-                    (unsigned long)total_chunks, b.size, frames, (unsigned long)dur_us);
+                    (unsigned long)total_chunks, sz, frames, (unsigned long)dur_us);
         }
 
-        /* Pace to real-time wall clock before invoking FMOD's buffer-done callback */
-        next_us += dur_us;
-        uint64_t now = mono_us();
-        if (next_us > now) {
-            uint64_t wait = next_us - now;
-            if (wait > 100000) { wait = 100000; next_us = now + wait; }
-            usleep((unsigned int)wait);
-        } else if (now - next_us > 200000) {
-            next_us = now;
+        /* Flush & pace once per ~42.7ms DMA burst (8x fewer vsock syscalls, 4x fewer timer wakeups) */
+        if (burst_bytes >= AUDIO_BURST_BYTES) {
+            if (pl->vsock_fd >= 0) {
+                memcpy(pl->tx_pkt + 0, &rate, 4);
+                memcpy(pl->tx_pkt + 4, &ch, 2);
+                memcpy(pl->tx_pkt + 6, &bits, 2);
+                memcpy(pl->tx_pkt + 8, &burst_bytes, 4);
+                if (vsock_write_all(pl->vsock_fd, pl->tx_pkt, 12 + burst_bytes) != 0) {
+                    close(pl->vsock_fd);
+                    pl->vsock_fd = -1;
+                }
+            }
+            burst_bytes = 0;
+            uint64_t now = mono_us();
+            if (next_us > now) {
+                uint64_t wait = next_us - now;
+                if (wait > 120000) { wait = 120000; next_us = now + wait; }
+                usleep((unsigned int)wait);
+            } else if (now - next_us > 200000) {
+                next_us = now;
+            }
         }
 
         if (cb && pl->alive) {
@@ -365,18 +403,27 @@ static const struct SLAndroidConfigurationItf_ g_cfg_vt = {
 static SLresult bq_Enqueue(SLAndroidSimpleBufferQueueItf self, const void *pBuffer, SLuint32 size) {
     PlayerObj *pl = pl_from_bq(self);
     if (!pBuffer || size == 0 || size > (1 << 20)) return SL_RESULT_PARAMETER_INVALID;
-    uint8_t *copy = (uint8_t *)malloc(size);
-    if (!copy) return SL_RESULT_PARAMETER_INVALID;
-    memcpy(copy, pBuffer, size);
+    uint8_t *heap = NULL;
+    if (size > BQ_INLINE_MAX) {
+        heap = (uint8_t *)malloc(size);
+        if (!heap) return SL_RESULT_PARAMETER_INVALID;
+        memcpy(heap, pBuffer, size);
+    }
     pthread_mutex_lock(pl->mtx);
     if (pl->q_count < BQ_CAP) {
-        pl->q[pl->q_tail].data = copy;
-        pl->q[pl->q_tail].size = size;
+        BqBuf *slot = &pl->q[pl->q_tail];
+        if (heap) {
+            slot->heap_data = heap;
+        } else {
+            slot->heap_data = NULL;
+            memcpy(slot->inline_data, pBuffer, size);
+        }
+        slot->size = size;
         pl->q_tail = (pl->q_tail + 1) % BQ_CAP;
         pl->q_count++;
         pthread_cond_signal(pl->cond);
-    } else {
-        free(copy);
+    } else if (heap) {
+        free(heap);
     }
     pthread_mutex_unlock(pl->mtx);
     return SL_RESULT_SUCCESS;
@@ -385,7 +432,10 @@ static SLresult bq_Clear(SLAndroidSimpleBufferQueueItf self) {
     PlayerObj *pl = pl_from_bq(self);
     pthread_mutex_lock(pl->mtx);
     while (pl->q_count > 0) {
-        if (pl->q[pl->q_head].data) free(pl->q[pl->q_head].data);
+        if (pl->q[pl->q_head].heap_data) {
+            free(pl->q[pl->q_head].heap_data);
+            pl->q[pl->q_head].heap_data = NULL;
+        }
         pl->q_head = (pl->q_head + 1) % BQ_CAP;
         pl->q_count--;
     }

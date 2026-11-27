@@ -41,6 +41,8 @@ extern char *getenv(const char *name);
 extern long strtol(const char *nptr, char **endptr, int base);
 extern int clock_gettime(int clk_id, struct timespec *tp);
 extern int usleep(unsigned int usec);
+extern long sysconf(int name);
+extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
 extern int mkdir(const char *path, unsigned int mode);
 extern int access(const char *path, int mode);
 extern int open(const char *path, int flags, ...);
@@ -1959,7 +1961,11 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             JObj *k = get_obj(args[0].l);
             const char *ks = (k && k->utf8) ? k->utf8 : "";
             if (strstr(ks, "FRAMES_PER_BUFFER")) { res.l = mk_str_utf8_locked("512"); return res; }
-            if (strstr(ks, "SAMPLE_RATE")) { res.l = mk_str_utf8_locked("48000"); return res; }
+            if (strstr(ks, "SAMPLE_RATE")) {
+                const char *ar = getenv("UNAPK_ARATE");
+                res.l = mk_str_utf8_locked((ar && *ar) ? ar : "48000");
+                return res;
+            }
             res.l = mk_str_utf8_locked(""); return res;
         }
     }
@@ -2824,8 +2830,16 @@ static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static volatile int g_paused = 0;
 
+static void pin_to_cpu(int cpu) {
+    long n = sysconf(84); /* _SC_NPROCESSORS_ONLN */
+    if (n < 2) return;
+    unsigned long mask = 1UL << ((unsigned int)cpu % (unsigned int)n);
+    sched_setaffinity(0, sizeof(mask), &mask);
+}
+
 static void *looper_thread_fn(void *arg) {
     (void)arg;
+    pin_to_cpu(1);
     for (;;) {
         pthread_mutex_lock(loop_mtx);
         while (loop_head == loop_tail) {
@@ -3298,6 +3312,8 @@ int main(int argc, char **argv, char **envp) {
         }
 
         int r = fn_nativeRender ? fn_nativeRender(&g_jni_env, g_unity_player) : -1;
+        /* Pin UnityMain to CPU 0 once worker/FMOD threads have spawned so CPU 0 JIT cache stays warm */
+        if (i == 5) pin_to_cpu(0);
         if (g_target_fps > 0 && g_il2cpp_handle && (!fps_icalls_resolved || (i % 30 == 0))) {
             if (!fps_icalls_resolved) {
                 void *(*resolve_icall)(const char *) = (void *(*)(const char *))dlsym(g_il2cpp_handle, "il2cpp_resolve_icall");

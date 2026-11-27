@@ -244,13 +244,20 @@ if (profile.width && profile.height) {
 }
 
 const frames = Number(params.get("frames") ?? 0); // 0 = continuous interactive
-const cpus = Number(params.get("cpus") || 1);
+const defaultCpus = Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+const cpus = Number(params.get("cpus") || defaultCpus);
 const persist = params.get("persist") !== "0";
 const clearCache = params.get("clearcache") === "1";
 const tapl = params.get("tapl") || "";
 
 // ---- WebGL2 context + extensions ----
-const gl = cv.getContext("webgl2", { antialias: true, depth: true, stencil: true, preserveDrawingBuffer: true });
+const gl = cv.getContext("webgl2", {
+  antialias: !isMobileDevice,
+  depth: true,
+  stencil: true,
+  preserveDrawingBuffer: true,
+  powerPreference: "high-performance",
+});
 if (!gl) {
   log("ERROR: WebGL2 unavailable");
   showBootError("WebGL2 unavailable in this browser");
@@ -567,8 +574,12 @@ function glDispatch(n, x, fv, stk, ret, pay) {
       if (n.startsWith("glUniform")) {
         const loc = glObjs.loc.get(Number(x[0]));
         if (loc === undefined || loc === null) return;
-        const f32 = () => new Float32Array(pay.slice().buffer);
-        const i32 = () => new Int32Array(pay.slice().buffer);
+        const f32 = () => (pay.byteOffset & 3) === 0
+          ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2)
+          : new Float32Array(pay.slice().buffer);
+        const i32 = () => (pay.byteOffset & 3) === 0
+          ? new Int32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2)
+          : new Int32Array(pay.slice().buffer);
         switch (n) {
           case "glUniform1i": gl.uniform1i(loc, Number(x[1])); return;
           case "glUniform2i": gl.uniform2i(loc, Number(x[1]), Number(x[2])); return;
@@ -605,31 +616,39 @@ function glDispatch(n, x, fv, stk, ret, pay) {
 async function handleGlesConn(conn) {
   log("[vsock:5000] GLES connected");
   setBootStatus("Loading game assets...");
-  let buf = new Uint8Array(0);
+  let buf = new Uint8Array(65536);
+  let bufLen = 0;
+  let dv = new DataView(buf.buffer);
+  const x = new Array(8);
+  const fv = new Array(8);
   const reader = conn.readable.getReader();
   try {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      const nb = new Uint8Array(buf.length + value.length);
-      nb.set(buf);
-      nb.set(value, buf.length);
-      buf = nb;
+      const need = bufLen + value.length;
+      if (need > buf.length) {
+        let cap = buf.length;
+        while (cap < need) cap <<= 1;
+        const nb = new Uint8Array(cap);
+        nb.set(buf.subarray(0, bufLen));
+        buf = nb;
+        dv = new DataView(buf.buffer);
+      }
+      buf.set(value, bufLen);
+      bufLen = need;
 
       let off = 0;
-      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-      while (off + 2 <= buf.length) {
+      while (off + 2 <= bufLen) {
         const nl = dv.getUint16(off, true);
         const hdrLen = 2 + nl + 64 + 64 + 8 + 8 + 4;
-        if (off + hdrLen > buf.length) break;
+        if (off + hdrLen > bufLen) break;
         const pl = dv.getUint32(off + 2 + nl + 144, true);
-        if (off + hdrLen + pl > buf.length) break;
+        if (off + hdrLen + pl > bufLen) break;
 
         let p = off + 2;
         const name = td.decode(buf.subarray(p, p + nl)); p += nl;
-        const x = new Array(8);
         for (let i = 0; i < 8; i++) { x[i] = dv.getBigUint64(p, true); p += 8; }
-        const fv = new Array(8);
         for (let i = 0; i < 8; i++) { fv[i] = dv.getBigUint64(p, true); p += 8; }
         const stk = dv.getBigUint64(p, true); p += 8;
         const ret = dv.getBigUint64(p, true); p += 8;
@@ -642,7 +661,10 @@ async function handleGlesConn(conn) {
           if (glStats.exceptions <= 10) log(`[gl] ${name} threw ${err}`);
         }
       }
-      if (off > 0) buf = buf.slice(off);
+      if (off > 0) {
+        if (off < bufLen) buf.copyWithin(0, off, bufLen);
+        bufLen -= off;
+      }
     }
   } finally {
     reader.releaseLock();
@@ -992,8 +1014,10 @@ setInterval(() => {
       : `booting: ${bootStageText} (${((now - pageT0) / 1000).toFixed(1)}s)`;
     return;
   }
+  const vs = window.__UNAPK?.vm?.stats?.();
+  const vmInfo = vs ? `cpus=${vs.cpus}  jit=${vs.jit?.enabled ? vs.jit.compiled : "off"}` : "";
   hudEl.textContent =
-    `gstate=${state.gtype}  frame=${state.frame}  fps=${fps.toFixed(1)}  swaps=${glStats.swaps}  draws=${glStats.draws}  objs=${state.objs ?? 0}\n` +
+    `gstate=${state.gtype}  frame=${state.frame}  fps=${fps.toFixed(1)}  swaps=${glStats.swaps}  draws=${glStats.draws}  objs=${state.objs ?? 0}  ${vmInfo}\n` +
     `progs=${glStats.progsOk}/${glStats.progsFail}  tex=${glStats.texUploads}  glErr=${glStats.exceptions}  tls=${netStats.tls443}  uwr=${netStats.uwr9500} (${(netStats.rxBytes / 1048576).toFixed(1)}MB)\n` +
     `audio=${audioStats.sampleRate ? `${audioStats.sampleRate}Hz/${audioStats.channels}ch` : "idle"}  chunks=${audioStats.chunks} (nz=${audioStats.nonZeroChunks})  peak=${audioStats.peakAmp}  ac=${audioStats.acState}${audioStats.muted ? " [MUTED]" : ""}`;
 }, 500);

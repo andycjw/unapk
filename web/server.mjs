@@ -306,6 +306,10 @@ srv.on("upgrade", (req, sock) => {
   let pending = [];
   let connected = false;
   let rxBuf = Buffer.alloc(0);
+  const pingTimer = setInterval(() => {
+    if (!sock.destroyed) sendWsFrame(sock, 0x9, Buffer.alloc(0));
+  }, 20000);
+  const stopPing = () => clearInterval(pingTimer);
 
   tcp.on("connect", () => {
     connected = true;
@@ -313,8 +317,9 @@ srv.on("upgrade", (req, sock) => {
     pending = [];
   });
   tcp.on("data", (d) => sendWsFrame(sock, 0x2, d));
-  tcp.on("close", () => { sendWsFrame(sock, 0x8, Buffer.alloc(0)); sock.end(); });
+  tcp.on("close", () => { stopPing(); sendWsFrame(sock, 0x8, Buffer.alloc(0)); sock.end(); });
   tcp.on("error", (e) => {
+    stopPing();
     console.error(`[ws-tcp] :${gport}->:${tport} err=${e.code || e.message}`);
     sendWsFrame(sock, 0x8, Buffer.alloc(0));
     sock.destroy();
@@ -335,7 +340,7 @@ srv.on("upgrade", (req, sock) => {
       const data = Buffer.from(rxBuf.subarray(off + mlen, off + mlen + plen));
       rxBuf = rxBuf.subarray(off + mlen + plen);
       if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
-      if (opcode === 0x8) { tcp.end(); sock.end(); return; }
+      if (opcode === 0x8) { stopPing(); tcp.end(); sock.end(); return; }
       else if (opcode === 0x9) sendWsFrame(sock, 0xa, data);
       else if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
         if (connected) tcp.write(data);
@@ -343,8 +348,8 @@ srv.on("upgrade", (req, sock) => {
       }
     }
   });
-  sock.on("close", () => tcp.destroy());
-  sock.on("error", () => tcp.destroy());
+  sock.on("close", () => { stopPing(); tcp.destroy(); });
+  sock.on("error", () => { stopPing(); tcp.destroy(); });
 });
 
 srv.listen(PORT, "127.0.0.1", () => {

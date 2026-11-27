@@ -518,6 +518,22 @@ static void (*fn_nativeSetInputString)(void *, void *, void *) = NULL;
 static void (*fn_nativeSoftInputClosed)(void *, void *) = NULL;
 static void (*fn_nativeSoftInputCanceled)(void *, void *) = NULL;
 static void (*fn_nativeSoftInputLostFocus)(void *, void *) = NULL;
+static void (*fn_nativeUnitySendMessage)(void *, void *, void *, void *, void *) = NULL;
+
+static void json_escape_str(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t o = 0;
+    if (!src) { dst[0] = 0; return; }
+    for (size_t i = 0; src[i] && o + 2 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = (char)c; }
+        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
+        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
+        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
+        else if (c >= 0x20) { dst[o++] = (char)c; }
+    }
+    dst[o] = 0;
+}
 
 /* Live browser input/control channel over AF_VSOCK (CID=2, port=5002) */
 #define AF_VSOCK 40
@@ -2177,8 +2193,19 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         if (strstr(name, "Alert") != NULL || strstr(name, "Dialog") != NULL || strstr(name, "alert") != NULL) {
             JObj *s0 = (nargs >= 1) ? get_obj(args[0].l) : NULL;
             JObj *s1 = (nargs >= 2) ? get_obj(args[1].l) : NULL;
-            dprintf(2, "[Etcetera.%s] title=%s msg=%s\n", name,
-                    (s0 && s0->utf8) ? s0->utf8 : "?", (s1 && s1->utf8) ? s1->utf8 : "?");
+            JObj *s2 = (nargs >= 3) ? get_obj(args[2].l) : NULL;
+            JObj *s3 = (nargs >= 4) ? get_obj(args[3].l) : NULL;
+            const char *t = (s0 && s0->utf8) ? s0->utf8 : "Alert";
+            const char *m = (s1 && s1->utf8) ? s1->utf8 : "";
+            const char *p = (s2 && s2->utf8 && s2->utf8[0]) ? s2->utf8 : "OK";
+            const char *n = (s3 && s3->utf8) ? s3->utf8 : "";
+            dprintf(2, "[Etcetera.%s] title=%s msg=%s pos=%s neg=%s\n", name, t, m, p, n);
+            char jt[192], jm[512], jp[64], jn[64];
+            json_escape_str(t, jt, sizeof(jt));
+            json_escape_str(m, jm, sizeof(jm));
+            json_escape_str(p, jp, sizeof(jp));
+            json_escape_str(n, jn, sizeof(jn));
+            input_send_json("{\"t\":\"alert\",\"title\":\"%s\",\"msg\":\"%s\",\"pos\":\"%s\",\"neg\":\"%s\"}", jt, jm, jp, jn);
             return res;
         }
         return res;
@@ -2619,6 +2646,7 @@ static int jni_RegisterNatives(void *env, void *cls, const JNINativeMethod *meth
             else if (strcmp(methods[i].name, "nativeSoftInputClosed") == 0) fn_nativeSoftInputClosed = methods[i].fnPtr;
             else if (strcmp(methods[i].name, "nativeSoftInputCanceled") == 0 || strcmp(methods[i].name, "nativeSetInputCanceled") == 0) fn_nativeSoftInputCanceled = methods[i].fnPtr;
             else if (strcmp(methods[i].name, "nativeSoftInputLostFocus") == 0) fn_nativeSoftInputLostFocus = methods[i].fnPtr;
+            else if (strcmp(methods[i].name, "nativeUnitySendMessage") == 0) fn_nativeUnitySendMessage = methods[i].fnPtr;
         } else if (is_jb) {
             if (strcmp(methods[i].name, "invoke") == 0) fn_jniBridgeInvoke = methods[i].fnPtr;
             else if (strcmp(methods[i].name, "delete") == 0) fn_jniBridgeDelete = methods[i].fnPtr;
@@ -3242,6 +3270,24 @@ int main(int argc, char **argv, char **envp) {
                     if (fn_nativeResume) fn_nativeResume(&g_jni_env, g_unity_player);
                     if (fn_nativeFocusChanged) fn_nativeFocusChanged(&g_jni_env, g_unity_player, 1);
                     input_send_json("{\"t\":\"paused\",\"paused\":false}");
+                }
+            } else if (ev.kind == 9) {
+                dprintf(1, "[alert-click] button='%s'\n", ev.text);
+                if (fn_nativeUnitySendMessage) {
+                    size_t blen = strlen(ev.text);
+                    lock();
+                    void *up_cls = intern_cls_locked("com/unity3d/player/UnityPlayer");
+                    void *js_obj = mk_str_utf8_locked("EtceteraAndroidManager");
+                    void *js_mth = mk_str_utf8_locked("alertButtonClicked");
+                    void *jb_msg = mk_array_locked("[B", 1, blen);
+                    if (jb_msg && blen > 0) memcpy(get_obj(jb_msg)->arr_data, ev.text, blen);
+                    unlock();
+                    fn_nativeUnitySendMessage(&g_jni_env, up_cls, js_obj, js_mth, jb_msg);
+                    lock();
+                    ref_dec_locked(js_obj);
+                    ref_dec_locked(js_mth);
+                    ref_dec_locked(jb_msg);
+                    unlock();
                 }
             }
         }

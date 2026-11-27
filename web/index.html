@@ -63,15 +63,16 @@
     background: rgba(18, 22, 34, 0.85); color: #cbd5e1; border: 1px solid rgba(100, 116, 150, 0.45);
     border-radius: 999px; padding: 5px 9px; font-size: 11px; backdrop-filter: blur(4px);
   }
-  #kb-modal {
+  #kb-modal, #alert-modal {
     position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
     background: rgba(0,0,0,0.72); z-index: 40;
   }
-  #kb-modal.open { display: flex; }
-  #kb-box {
+  #kb-modal.open, #alert-modal.open { display: flex; }
+  #kb-box, #alert-box {
     background: #171b26; border: 1px solid #3c4866; border-radius: 8px;
-    padding: 14px; width: min(300px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px;
+    padding: 14px; width: min(320px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px;
   }
+  #alert-msg { font-size: 13px; line-height: 1.45; color: #dde3ee; white-space: pre-wrap; }
   #kb-input {
     background: #0b0d14; color: #fff; border: 1px solid #4d5d82; border-radius: 4px;
     padding: 8px; font-size: 16px; font-family: inherit;
@@ -122,6 +123,16 @@
       <div class="row" style="justify-content:flex-end">
         <button id="kb-cancel">Cancel</button>
         <button id="kb-ok" style="background:#2b5797;border-color:#4b83d1">OK</button>
+      </div>
+    </div>
+  </div>
+  <div id="alert-modal">
+    <div id="alert-box">
+      <strong id="alert-title" style="font-size:14px;color:#fff">Alert</strong>
+      <div id="alert-msg"></div>
+      <div class="row" style="justify-content:flex-end">
+        <button id="alert-neg" style="display:none">Cancel</button>
+        <button id="alert-pos" style="background:#2b5797;border-color:#4b83d1">OK</button>
       </div>
     </div>
   </div>
@@ -938,6 +949,25 @@ async function handleInputConn(conn) {
           } else if (msg.t === "paused") {
             state.paused = !!msg.paused;
             log(`[lifecycle] ${state.paused ? "paused (background)" : "resumed (foreground)"}`);
+          } else if (msg.t === "alert") {
+            const modal = document.getElementById("alert-modal");
+            const posBtn = document.getElementById("alert-pos");
+            const negBtn = document.getElementById("alert-neg");
+            document.getElementById("alert-title").textContent = msg.title || "Alert";
+            document.getElementById("alert-msg").textContent = msg.msg || "";
+            const posText = msg.pos || "OK";
+            const negText = msg.neg || "";
+            posBtn.textContent = posText;
+            posBtn.onclick = () => { modal.classList.remove("open"); sendInput(9, 0, 0, posText); };
+            if (negText) {
+              negBtn.textContent = negText;
+              negBtn.style.display = "";
+              negBtn.onclick = () => { modal.classList.remove("open"); sendInput(9, 0, 0, negText); };
+            } else {
+              negBtn.style.display = "none";
+            }
+            modal.classList.add("open");
+            log(`[alert] ${msg.title}: ${msg.msg}`);
           } else if (msg.t === "softinput") {
             state.softInputOpen = !!msg.open;
             state.softInputText = msg.text || "";

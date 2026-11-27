@@ -180,6 +180,17 @@ function resolveStatic(urlPath) {
 
 const srv = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  if (urlPath === "/profile.json") {
+    const workPath = path.join(BUILD_DIR, "work.erofs");
+    let workVer = "0";
+    try {
+      const wst = fs.statSync(workPath);
+      workVer = `${wst.size}-${Math.floor(wst.mtimeMs)}`;
+    } catch {}
+    const body = JSON.stringify({ ...profile, workVer });
+    res.writeHead(200, { ...ISOLATE_HEADERS, "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(body)) });
+    return res.end(body);
+  }
   const full = resolveStatic(urlPath);
   if (!full) {
     res.writeHead(404, ISOLATE_HEADERS);

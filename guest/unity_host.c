@@ -3229,9 +3229,8 @@ int main(int argc, char **argv, char **envp) {
         }
 
         int r = fn_nativeRender ? fn_nativeRender(&g_jni_env, g_unity_player) : -1;
-        LibBases lb = {0, 0};
-        if (!il_logged || (i % 10 == 0) || do_ui_log) dl_iterate_phdr(phdr_cb, &lb);
-        else lb.ib = il_logged;
+        LibBases lb = {0, il_logged};
+        if (!il_logged) dl_iterate_phdr(phdr_cb, &lb);
         if (lb.ib && !il_logged) {
             il_logged = lb.ib;
             dprintf(1, "[unity_host@%d] t=%.1fms libunity=0x%lx libil2cpp=0x%lx loaded!\n",
@@ -3258,8 +3257,7 @@ int main(int argc, char **argv, char **envp) {
         if (nframes <= 0 && swaps > 10) {
             double fms = now_ms() - ft0;
             if (fms < 15.0) usleep((unsigned int)((15.0 - fms) * 1000.0));
-            else usleep(1000);
-        } else {
+        } else if (nframes > 0) {
             usleep(1000);
         }
     }

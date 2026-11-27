@@ -1,6 +1,7 @@
 #include <stddef.h>
 
 typedef unsigned char uint8_t;
+typedef signed char int8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef int int32_t;
@@ -129,51 +130,99 @@ static void vsock_append_locked(const void *src, size_t n) {
     g_txlen += n;
 }
 
-static uint64_t f32_bits(float v) {
-    uint32_t u = 0;
-    memcpy(&u, &v, 4);
-    return (uint64_t)u;
+/* Compact binary GLES opcode protocol (v2) streamed over AF_VSOCK:5000 */
+enum {
+    OP_GEN_TEX = 1, OP_GEN_BUF = 2, OP_GEN_FB = 3, OP_GEN_RB = 4, OP_GEN_VAO = 5,
+    OP_DEL_TEX = 6, OP_DEL_BUF = 7, OP_DEL_FB = 8, OP_DEL_RB = 9, OP_DEL_VAO = 10,
+    OP_CREATE_SHADER = 11, OP_CREATE_PROG = 12, OP_SHADER_SRC = 13, OP_COMPILE_SHADER = 14,
+    OP_ATTACH_SHADER = 15, OP_DETACH_SHADER = 16, OP_DEL_SHADER = 17, OP_DEL_PROG = 18,
+    OP_LINK_PROG = 19, OP_USE_PROG = 20, OP_BIND_ATTRIB_LOC = 21, OP_GET_UNI_LOC = 22,
+    OP_BIND_TEX = 23, OP_ACTIVE_TEX = 24, OP_BIND_BUF = 25, OP_BUF_DATA = 26, OP_BUF_SUB_DATA = 27,
+    OP_ENABLE_VAA = 28, OP_DISABLE_VAA = 29, OP_VERTEX_ATTRIB_PTR = 30,
+    OP_DRAW_ELEMS = 31, OP_DRAW_ARRAYS = 32,
+    OP_TEX_IMG_2D = 33, OP_TEX_SUB_IMG_2D = 34, OP_COMP_TEX_IMG_2D = 35, OP_COMP_TEX_SUB_IMG_2D = 36,
+    OP_COPY_TEX_IMG_2D = 37, OP_COPY_TEX_SUB_IMG_2D = 38,
+    OP_TEX_PARAM_I = 39, OP_TEX_PARAM_F = 40, OP_TEX_STOR_2D = 41, OP_TEX_STOR_3D = 42, OP_GEN_MIPMAP = 43,
+    OP_CLEAR = 44, OP_CLEAR_COLOR = 45, OP_CLEAR_DEPTH = 46, OP_CLEAR_STENCIL = 47,
+    OP_VIEWPORT = 48, OP_SCISSOR = 49, OP_ENABLE = 50, OP_DISABLE = 51,
+    OP_DEPTH_MASK = 52, OP_DEPTH_FUNC = 53, OP_COLOR_MASK = 54,
+    OP_BLEND_FUNC = 55, OP_BLEND_FUNC_SEP = 56, OP_BLEND_EQ = 57, OP_BLEND_EQ_SEP = 58, OP_BLEND_COLOR = 59,
+    OP_STENCIL_FUNC = 60, OP_STENCIL_FUNC_SEP = 61, OP_STENCIL_OP = 62, OP_STENCIL_OP_SEP = 63,
+    OP_STENCIL_MASK = 64, OP_STENCIL_MASK_SEP = 65,
+    OP_CULL_FACE = 66, OP_FRONT_FACE = 67, OP_LINE_WIDTH = 68, OP_PIXEL_STORE_I = 69,
+    OP_POLY_OFFSET = 70, OP_SAMPLE_COV = 71, OP_HINT = 72,
+    OP_BIND_FB = 73, OP_FB_TEX_2D = 74, OP_BIND_RB = 75, OP_RB_STOR = 76, OP_RB_STOR_MS = 77,
+    OP_FB_RB = 78, OP_BIND_VAO = 79, OP_BLIT_FB = 80, OP_READ_BUF = 81, OP_DRAW_BUFS = 82, OP_SWAP = 83,
+    OP_UNI_1I = 84, OP_UNI_2I = 85, OP_UNI_3I = 86, OP_UNI_4I = 87,
+    OP_UNI_1F = 88, OP_UNI_2F = 89, OP_UNI_3F = 90, OP_UNI_4F = 91,
+    OP_UNI_1IV = 92, OP_UNI_2IV = 93, OP_UNI_3IV = 94, OP_UNI_4IV = 95,
+    OP_UNI_1FV = 96, OP_UNI_2FV = 97, OP_UNI_3FV = 98, OP_UNI_4FV = 99,
+    OP_UNI_MAT2 = 100, OP_UNI_MAT3 = 101, OP_UNI_MAT4 = 102,
+};
+
+/* Guest-side GL state cache to suppress redundant per-draw calls before vsock */
+static uint32_t st_prog = 0xffffffffu;
+static uint32_t st_act_unit = 0;
+static uint32_t st_tex2d[16] = {
+    0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,
+    0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu
+};
+static uint32_t st_ab = 0xffffffffu, st_eb = 0xffffffffu, st_fb = 0xffffffffu;
+static int32_t st_vp[4] = {-1,-1,-1,-1};
+static int32_t st_sc[4] = {-1,-1,-1,-1};
+static int st_dmask = -1, st_dfunc = -1, st_cull = -1, st_fface = -1;
+static int st_cmask = -1;
+static uint32_t st_bfn[4] = {0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu};
+static uint32_t st_beq[2] = {0xffffffffu,0xffffffffu};
+static int8_t st_cap_blend = -1, st_cap_depth = -1, st_cap_sciss = -1, st_cap_cull = -1, st_cap_stenc = -1;
+
+static int8_t *cap_slot(uint32_t cap) {
+    switch (cap) {
+        case 0x0BE2: return &st_cap_blend; /* GL_BLEND */
+        case 0x0B71: return &st_cap_depth; /* GL_DEPTH_TEST */
+        case 0x0C11: return &st_cap_sciss; /* GL_SCISSOR_TEST */
+        case 0x0B44: return &st_cap_cull;  /* GL_CULL_FACE */
+        case 0x0B90: return &st_cap_stenc; /* GL_STENCIL_TEST */
+        default: return NULL;
+    }
 }
 
-/* Binary GLES call record format streamed over AF_VSOCK:5000 to web/index.html glDispatch() */
-static void emit_rec(const char *name,
-                     uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
-                     uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7,
-                     uint64_t f0, uint64_t f1, uint64_t f2, uint64_t f3,
-                     uint64_t stk, uint64_t ret,
-                     const void *pay, uint32_t plen,
-                     int flush_now) {
+static void emit_op(uint8_t op, uint8_t nx, const uint32_t *xs,
+                    uint8_t nf, const float *fs,
+                    const void *pay, uint32_t plen, int flush_now) {
     gl_lock();
     vsock_ensure_locked();
     if (g_vsock_fd < 0) {
         gl_unlock();
         return;
     }
-    uint16_t nlen = (uint16_t)strlen(name);
-    uint64_t xs[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
-    uint64_t fs[8] = {f0, f1, f2, f3, 0, 0, 0, 0};
-    vsock_append_locked(&nlen, 2);
-    vsock_append_locked(name, nlen);
-    vsock_append_locked(xs, 64);
-    vsock_append_locked(fs, 64);
-    vsock_append_locked(&stk, 8);
-    vsock_append_locked(&ret, 8);
-    vsock_append_locked(&plen, 4);
-    if (pay && plen > 0) vsock_append_locked(pay, plen);
+    uint8_t has_pay = (pay && plen > 0) ? 1 : 0;
+    uint32_t hdr[16];
+    uint8_t *hb = (uint8_t *)hdr;
+    hb[0] = op;
+    hb[1] = nx;
+    hb[2] = nf;
+    hb[3] = has_pay;
+    size_t pos = 4;
+    if (nx > 0) { memcpy(hb + pos, xs, (size_t)nx * 4); pos += (size_t)nx * 4; }
+    if (nf > 0) { memcpy(hb + pos, fs, (size_t)nf * 4); pos += (size_t)nf * 4; }
+    if (has_pay) { memcpy(hb + pos, &plen, 4); pos += 4; }
+    vsock_append_locked(hb, pos);
+    if (has_pay) vsock_append_locked(pay, plen);
     if (flush_now || g_txlen >= 128 * 1024) vsock_flush_locked();
     gl_unlock();
 }
 
-#define EMIT0(nm) emit_rec(nm, 0,0,0,0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 0)
-#define EMIT1(nm,a) emit_rec(nm, (uint64_t)(a),0,0,0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 0)
-#define EMIT2(nm,a,b) emit_rec(nm, (uint64_t)(a),(uint64_t)(b),0,0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 0)
-#define EMIT3(nm,a,b,c) emit_rec(nm, (uint64_t)(a),(uint64_t)(b),(uint64_t)(c),0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 0)
-#define EMIT4(nm,a,b,c,d) emit_rec(nm, (uint64_t)(a),(uint64_t)(b),(uint64_t)(c),(uint64_t)(d),0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 0)
-#define EMIT5(nm,a,b,c,d,e) emit_rec(nm, (uint64_t)(a),(uint64_t)(b),(uint64_t)(c),(uint64_t)(d),(uint64_t)(e),0,0,0, 0,0,0,0, 0,0, NULL, 0, 0)
-#define EMIT6(nm,a,b,c,d,e,f) emit_rec(nm, (uint64_t)(a),(uint64_t)(b),(uint64_t)(c),(uint64_t)(d),(uint64_t)(e),(uint64_t)(f),0,0, 0,0,0,0, 0,0, NULL, 0, 0)
+static inline void emit_x0(uint8_t op) { emit_op(op, 0, NULL, 0, NULL, NULL, 0, 0); }
+static inline void emit_x1(uint8_t op, uint32_t a) { uint32_t x[1] = {a}; emit_op(op, 1, x, 0, NULL, NULL, 0, 0); }
+static inline void emit_x2(uint8_t op, uint32_t a, uint32_t b) { uint32_t x[2] = {a, b}; emit_op(op, 2, x, 0, NULL, NULL, 0, 0); }
+static inline void emit_x3(uint8_t op, uint32_t a, uint32_t b, uint32_t c) { uint32_t x[3] = {a, b, c}; emit_op(op, 3, x, 0, NULL, NULL, 0, 0); }
+static inline void emit_x4(uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { uint32_t x[4] = {a, b, c, d}; emit_op(op, 4, x, 0, NULL, NULL, 0, 0); }
+static inline void emit_x5(uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) { uint32_t x[5] = {a, b, c, d, e}; emit_op(op, 5, x, 0, NULL, NULL, 0, 0); }
+static inline void emit_x6(uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) { uint32_t x[6] = {a, b, c, d, e, f}; emit_op(op, 6, x, 0, NULL, NULL, 0, 0); }
 
 void unapk_gles_emit_swap(void) {
-    emit_rec("eglSwapBuffers", 0,0,0,0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 1);
+    emit_op(OP_SWAP, 0, NULL, 0, NULL, NULL, 0, 1);
 }
 
 void unapk_gles_flush(void) {
@@ -514,7 +563,7 @@ uint32_t glCreateShader(uint32_t type) {
     ShaderEnt *s = find_shader_locked(id, 1);
     if (s) s->type = type;
     gl_unlock();
-    emit_rec("glCreateShader", type,0,0,0,0,0,0,0, 0,0,0,0, 0, id, NULL, 0, 0);
+    emit_x2(OP_CREATE_SHADER, type, id);
     return id;
 }
 
@@ -524,7 +573,7 @@ uint32_t glCreateProgram(void) {
     gl_lock();
     find_prog_locked(id, 1);
     gl_unlock();
-    emit_rec("glCreateProgram", 0,0,0,0,0,0,0,0, 0,0,0,0, 0, id, NULL, 0, 0);
+    emit_x1(OP_CREATE_PROG, id);
     return id;
 }
 
@@ -559,18 +608,19 @@ void glShaderSource(uint32_t sh, int32_t cnt, const char **str, const int32_t *l
         }
         gl_unlock();
     }
-    emit_rec("glShaderSource", sh, (uint64_t)cnt, 0,0,0,0,0,0, 0,0,0,0, 0,0, cat, (uint32_t)pos, 0);
+    uint32_t x[1] = {sh};
+    emit_op(OP_SHADER_SRC, 1, x, 0, NULL, cat, (uint32_t)pos, 0);
     free(cat);
 }
 
-void glCompileShader(uint32_t sh) { EMIT1("glCompileShader", sh); }
+void glCompileShader(uint32_t sh) { emit_x1(OP_COMPILE_SHADER, sh); }
 
 void glAttachShader(uint32_t p, uint32_t s) {
     gl_lock();
     ProgEnt *pe = find_prog_locked(p, 1);
     if (pe && pe->nshaders < 8) pe->shaders[pe->nshaders++] = s;
     gl_unlock();
-    EMIT2("glAttachShader", p, s);
+    emit_x2(OP_ATTACH_SHADER, p, s);
 }
 
 void glDetachShader(uint32_t p, uint32_t s) {
@@ -582,7 +632,7 @@ void glDetachShader(uint32_t p, uint32_t s) {
         pe->nshaders = out;
     }
     gl_unlock();
-    EMIT2("glDetachShader", p, s);
+    emit_x2(OP_DETACH_SHADER, p, s);
 }
 
 void glBindAttribLocation(uint32_t p, uint32_t idx, const char *name) {
@@ -598,7 +648,8 @@ void glBindAttribLocation(uint32_t p, uint32_t idx, const char *name) {
         pe->nbound++;
     }
     gl_unlock();
-    emit_rec("glBindAttribLocation", p, idx, 0,0,0,0,0,0, 0,0,0,0, 0,0, name, (uint32_t)(strlen(name) + 1), 0);
+    uint32_t x[2] = {p, idx};
+    emit_op(OP_BIND_ATTRIB_LOC, 2, x, 0, NULL, name, (uint32_t)(strlen(name) + 1), 0);
 }
 
 void glLinkProgram(uint32_t p) {
@@ -619,12 +670,19 @@ void glLinkProgram(uint32_t p) {
         }
     }
     gl_unlock();
-    EMIT1("glLinkProgram", p);
+    emit_x1(OP_LINK_PROG, p);
 }
 
-void glDeleteShader(uint32_t s) { EMIT1("glDeleteShader", s); }
-void glDeleteProgram(uint32_t p) { EMIT1("glDeleteProgram", p); }
-void glUseProgram(uint32_t p) { EMIT1("glUseProgram", p); }
+void glDeleteShader(uint32_t s) { emit_x1(OP_DEL_SHADER, s); }
+void glDeleteProgram(uint32_t p) {
+    if (st_prog == p) st_prog = 0xffffffffu;
+    emit_x1(OP_DEL_PROG, p);
+}
+void glUseProgram(uint32_t p) {
+    if (st_prog == p) return;
+    st_prog = p;
+    emit_x1(OP_USE_PROG, p);
+}
 
 void glGetShaderiv(uint32_t sh, uint32_t pname, int32_t *params) {
     if (!params) return;
@@ -732,7 +790,8 @@ void glGetProgramInfoLog(uint32_t p, int32_t bufSize, int32_t *length, char *log
 int32_t glGetUniformLocation(uint32_t p, const char *name) {
     if (!name) return -1;
     uint32_t id = mint_id();
-    emit_rec("glGetUniformLocation", p, 0,0,0,0,0,0,0, 0,0,0,0, 0, id, name, (uint32_t)(strlen(name) + 1), 0);
+    uint32_t x[2] = {p, id};
+    emit_op(OP_GET_UNI_LOC, 2, x, 0, NULL, name, (uint32_t)(strlen(name) + 1), 0);
     return (int32_t)id;
 }
 
@@ -753,50 +812,78 @@ int32_t glGetAttribLocation(uint32_t p, const char *name) {
     }
     gl_unlock();
     if (loc < 0) loc = 0;
-    emit_rec("glGetAttribLocation", p, 0,0,0,0,0,0,0, 0,0,0,0, 0, (uint64_t)(uint32_t)loc, name, (uint32_t)(strlen(name) + 1), 0);
     return loc;
 }
 
 /* ---- Object Gen / Delete / Bind ---- */
-static void emit_ids(const char *nm, int32_t n, const uint32_t *ids) {
+static void emit_ids(uint8_t op, int32_t n, const uint32_t *ids) {
     if (n <= 0 || !ids) return;
-    emit_rec(nm, (uint64_t)n, 0,0,0,0,0,0,0, 0,0,0,0, 0,0, ids, (uint32_t)(n * 4), 0);
+    emit_op(op, 0, NULL, 0, NULL, ids, (uint32_t)(n * 4), 0);
 }
 
-void glGenBuffers(int32_t n, uint32_t *b) { gen_ids(n, b); emit_ids("glGenBuffers", n, b); }
-void glGenTextures(int32_t n, uint32_t *t) { gen_ids(n, t); emit_ids("glGenTextures", n, t); }
-void glGenFramebuffers(int32_t n, uint32_t *f) { gen_ids(n, f); emit_ids("glGenFramebuffers", n, f); }
-void glGenRenderbuffers(int32_t n, uint32_t *r) { gen_ids(n, r); emit_ids("glGenRenderbuffers", n, r); }
-void glGenVertexArrays(int32_t n, uint32_t *a) { gen_ids(n, a); emit_ids("glGenVertexArrays", n, a); }
-void glGenVertexArraysOES(int32_t n, uint32_t *a) { gen_ids(n, a); emit_ids("glGenVertexArraysOES", n, a); }
+void glGenBuffers(int32_t n, uint32_t *b) { gen_ids(n, b); emit_ids(OP_GEN_BUF, n, b); }
+void glGenTextures(int32_t n, uint32_t *t) { gen_ids(n, t); emit_ids(OP_GEN_TEX, n, t); }
+void glGenFramebuffers(int32_t n, uint32_t *f) { gen_ids(n, f); emit_ids(OP_GEN_FB, n, f); }
+void glGenRenderbuffers(int32_t n, uint32_t *r) { gen_ids(n, r); emit_ids(OP_GEN_RB, n, r); }
+void glGenVertexArrays(int32_t n, uint32_t *a) { gen_ids(n, a); emit_ids(OP_GEN_VAO, n, a); }
+void glGenVertexArraysOES(int32_t n, uint32_t *a) { gen_ids(n, a); emit_ids(OP_GEN_VAO, n, a); }
 void glGenQueries(int32_t n, uint32_t *q) { gen_ids(n, q); }
 void glGenQueriesEXT(int32_t n, uint32_t *q) { gen_ids(n, q); }
 void glGenSamplers(int32_t n, uint32_t *s) { gen_ids(n, s); }
 
-void glDeleteBuffers(int32_t n, const uint32_t *b) { emit_ids("glDeleteBuffers", n, b); }
-void glDeleteTextures(int32_t n, const uint32_t *t) { emit_ids("glDeleteTextures", n, t); }
-void glDeleteFramebuffers(int32_t n, const uint32_t *f) { emit_ids("glDeleteFramebuffers", n, f); }
-void glDeleteRenderbuffers(int32_t n, const uint32_t *r) { emit_ids("glDeleteRenderbuffers", n, r); }
-void glDeleteVertexArrays(int32_t n, const uint32_t *a) { emit_ids("glDeleteVertexArrays", n, a); }
-void glDeleteVertexArraysOES(int32_t n, const uint32_t *a) { emit_ids("glDeleteVertexArraysOES", n, a); }
+void glDeleteBuffers(int32_t n, const uint32_t *b) {
+    if (b) for (int32_t i = 0; i < n; i++) { if (st_ab == b[i]) st_ab = 0xffffffffu; if (st_eb == b[i]) st_eb = 0xffffffffu; }
+    emit_ids(OP_DEL_BUF, n, b);
+}
+void glDeleteTextures(int32_t n, const uint32_t *t) {
+    if (t) for (int32_t i = 0; i < n; i++) for (int u = 0; u < 16; u++) if (st_tex2d[u] == t[i]) st_tex2d[u] = 0xffffffffu;
+    emit_ids(OP_DEL_TEX, n, t);
+}
+void glDeleteFramebuffers(int32_t n, const uint32_t *f) {
+    if (f) for (int32_t i = 0; i < n; i++) if (st_fb == f[i]) st_fb = 0xffffffffu;
+    emit_ids(OP_DEL_FB, n, f);
+}
+void glDeleteRenderbuffers(int32_t n, const uint32_t *r) { emit_ids(OP_DEL_RB, n, r); }
+void glDeleteVertexArrays(int32_t n, const uint32_t *a) { st_eb = 0xffffffffu; emit_ids(OP_DEL_VAO, n, a); }
+void glDeleteVertexArraysOES(int32_t n, const uint32_t *a) { st_eb = 0xffffffffu; emit_ids(OP_DEL_VAO, n, a); }
 
-void glBindBuffer(uint32_t t, uint32_t b) { EMIT2("glBindBuffer", t, b); }
-void glBindTexture(uint32_t t, uint32_t tx) { EMIT2("glBindTexture", t, tx); }
-void glBindFramebuffer(uint32_t t, uint32_t fb) { EMIT2("glBindFramebuffer", t, fb); }
-void glBindRenderbuffer(uint32_t t, uint32_t rb) { EMIT2("glBindRenderbuffer", t, rb); }
-void glBindVertexArray(uint32_t a) { EMIT1("glBindVertexArray", a); }
-void glBindVertexArrayOES(uint32_t a) { EMIT1("glBindVertexArrayOES", a); }
-void glActiveTexture(uint32_t t) { EMIT1("glActiveTexture", t); }
+void glBindBuffer(uint32_t t, uint32_t b) {
+    if (t == 0x8892) { if (st_ab == b) return; st_ab = b; }
+    else if (t == 0x8893) { if (st_eb == b) return; st_eb = b; }
+    emit_x2(OP_BIND_BUF, t, b);
+}
+void glBindTexture(uint32_t t, uint32_t tx) {
+    if (t == 0x0DE1 && st_act_unit < 16) {
+        if (st_tex2d[st_act_unit] == tx) return;
+        st_tex2d[st_act_unit] = tx;
+    }
+    emit_x2(OP_BIND_TEX, t, tx);
+}
+void glBindFramebuffer(uint32_t t, uint32_t fb) {
+    if (t == 0x8D40) { if (st_fb == fb) return; st_fb = fb; }
+    emit_x2(OP_BIND_FB, t, fb);
+}
+void glBindRenderbuffer(uint32_t t, uint32_t rb) { emit_x2(OP_BIND_RB, t, rb); }
+void glBindVertexArray(uint32_t a) { st_eb = 0xffffffffu; emit_x1(OP_BIND_VAO, a); }
+void glBindVertexArrayOES(uint32_t a) { st_eb = 0xffffffffu; emit_x1(OP_BIND_VAO, a); }
+void glActiveTexture(uint32_t t) {
+    uint32_t u = t - 0x84C0;
+    if (u < 16 && st_act_unit == u) return;
+    if (u < 16) st_act_unit = u;
+    emit_x1(OP_ACTIVE_TEX, t);
+}
 
 /* ---- Buffers ---- */
 void glBufferData(uint32_t t, ssize_t sz, const void *d, uint32_t u) {
     uint32_t plen = (d && sz > 0) ? (uint32_t)sz : 0;
-    emit_rec("glBufferData", t, (uint64_t)sz, (uint64_t)(uintptr_t)d, u, 0,0,0,0, 0,0,0,0, 0,0, d, plen, 0);
+    uint32_t x[3] = {t, (uint32_t)sz, u};
+    emit_op(OP_BUF_DATA, 3, x, 0, NULL, d, plen, 0);
 }
 
 void glBufferSubData(uint32_t t, ssize_t off, ssize_t sz, const void *d) {
     uint32_t plen = (d && sz > 0) ? (uint32_t)sz : 0;
-    emit_rec("glBufferSubData", t, (uint64_t)off, (uint64_t)sz, (uint64_t)(uintptr_t)d, 0,0,0,0, 0,0,0,0, 0,0, d, plen, 0);
+    uint32_t x[2] = {t, (uint32_t)off};
+    emit_op(OP_BUF_SUB_DATA, 2, x, 0, NULL, d, plen, 0);
 }
 
 void *glMapBufferRange(uint32_t target, ssize_t offset, ssize_t length, uint32_t access) {
@@ -824,28 +911,28 @@ uint8_t glUnmapBuffer(uint32_t target) {
 uint8_t glUnmapBufferOES(uint32_t target) { return glUnmapBuffer(target); }
 
 /* ---- Vertex Attributes & Draws ---- */
-void glEnableVertexAttribArray(uint32_t idx) { EMIT1("glEnableVertexAttribArray", idx); }
-void glDisableVertexAttribArray(uint32_t idx) { EMIT1("glDisableVertexAttribArray", idx); }
+void glEnableVertexAttribArray(uint32_t idx) { emit_x1(OP_ENABLE_VAA, idx); }
+void glDisableVertexAttribArray(uint32_t idx) { emit_x1(OP_DISABLE_VAA, idx); }
 void glVertexAttribPointer(uint32_t idx, int32_t sz, uint32_t ty, uint8_t norm, int32_t stride, const void *ptr) {
-    EMIT6("glVertexAttribPointer", idx, sz, ty, norm, stride, (uintptr_t)ptr);
+    emit_x6(OP_VERTEX_ATTRIB_PTR, idx, (uint32_t)sz, ty, norm, (uint32_t)stride, (uint32_t)(uintptr_t)ptr);
 }
 
 void glDrawElements(uint32_t m, int32_t c, uint32_t t, const void *idx) {
     __atomic_fetch_add(&stat_draws, 1, __ATOMIC_RELAXED);
-    EMIT4("glDrawElements", m, c, t, (uintptr_t)idx);
+    emit_x4(OP_DRAW_ELEMS, m, (uint32_t)c, t, (uint32_t)(uintptr_t)idx);
 }
 void glDrawArrays(uint32_t m, int32_t f, int32_t c) {
     __atomic_fetch_add(&stat_draws, 1, __ATOMIC_RELAXED);
-    EMIT3("glDrawArrays", m, f, c);
+    emit_x3(OP_DRAW_ARRAYS, m, (uint32_t)f, (uint32_t)c);
 }
 void glDrawElementsInstanced(uint32_t m, int32_t c, uint32_t t, const void *idx, int32_t ic) {
     __atomic_fetch_add(&stat_draws, 1, __ATOMIC_RELAXED);
-    EMIT4("glDrawElements", m, c, t, (uintptr_t)idx);
+    emit_x4(OP_DRAW_ELEMS, m, (uint32_t)c, t, (uint32_t)(uintptr_t)idx);
     (void)ic;
 }
 void glDrawArraysInstanced(uint32_t m, int32_t f, int32_t c, int32_t ic) {
     __atomic_fetch_add(&stat_draws, 1, __ATOMIC_RELAXED);
-    EMIT3("glDrawArrays", m, f, c);
+    emit_x3(OP_DRAW_ARRAYS, m, (uint32_t)f, (uint32_t)c);
     (void)ic;
 }
 
@@ -853,150 +940,211 @@ void glDrawArraysInstanced(uint32_t m, int32_t f, int32_t c, int32_t ic) {
 void glTexImage2D(uint32_t target, int32_t lvl, int32_t ifmt, int32_t w, int32_t h, int32_t b, uint32_t fmt, uint32_t ty, const void *p) {
     __atomic_fetch_add(&stat_tex, 1, __ATOMIC_RELAXED);
     size_t sz = p ? tex_bytes(w, h, fmt, ty) : 0;
-    emit_rec("glTexImage2D", target, (uint64_t)lvl, (uint64_t)(uint32_t)ifmt, (uint64_t)w,
-             (uint64_t)h, (uint64_t)b, fmt, ty, 0,0,0,0, (uint64_t)(uintptr_t)p, 0, p, (uint32_t)sz, 0);
+    uint32_t x[8] = {target, (uint32_t)lvl, (uint32_t)ifmt, (uint32_t)w, (uint32_t)h, (uint32_t)b, fmt, ty};
+    emit_op(OP_TEX_IMG_2D, 8, x, 0, NULL, p, (uint32_t)sz, 0);
 }
 void glTexSubImage2D(uint32_t target, int32_t lvl, int32_t xoff, int32_t yoff, int32_t w, int32_t h, uint32_t fmt, uint32_t ty, const void *p) {
     size_t sz = p ? tex_bytes(w, h, fmt, ty) : 0;
-    emit_rec("glTexSubImage2D", target, (uint64_t)lvl, (uint64_t)xoff, (uint64_t)yoff,
-             (uint64_t)w, (uint64_t)h, fmt, ty, 0,0,0,0, (uint64_t)(uintptr_t)p, 0, p, (uint32_t)sz, 0);
+    uint32_t x[8] = {target, (uint32_t)lvl, (uint32_t)xoff, (uint32_t)yoff, (uint32_t)w, (uint32_t)h, fmt, ty};
+    emit_op(OP_TEX_SUB_IMG_2D, 8, x, 0, NULL, p, (uint32_t)sz, 0);
 }
 void glCompressedTexImage2D(uint32_t target, int32_t lvl, uint32_t ifmt, int32_t w, int32_t h, int32_t b, int32_t sz, const void *p) {
     __atomic_fetch_add(&stat_tex, 1, __ATOMIC_RELAXED);
     uint32_t plen = (p && sz > 0) ? (uint32_t)sz : 0;
-    emit_rec("glCompressedTexImage2D", target, (uint64_t)lvl, ifmt, (uint64_t)w,
-             (uint64_t)h, (uint64_t)b, (uint64_t)sz, (uint64_t)(uintptr_t)p, 0,0,0,0, 0,0, p, plen, 0);
+    uint32_t x[6] = {target, (uint32_t)lvl, ifmt, (uint32_t)w, (uint32_t)h, (uint32_t)b};
+    emit_op(OP_COMP_TEX_IMG_2D, 6, x, 0, NULL, p, plen, 0);
 }
 void glCompressedTexSubImage2D(uint32_t target, int32_t lvl, int32_t xoff, int32_t yoff, int32_t w, int32_t h, uint32_t fmt, int32_t sz, const void *p) {
     uint32_t plen = (p && sz > 0) ? (uint32_t)sz : 0;
-    emit_rec("glCompressedTexSubImage2D", target, (uint64_t)lvl, (uint64_t)xoff, (uint64_t)yoff,
-             (uint64_t)w, (uint64_t)h, fmt, (uint64_t)sz, 0,0,0,0, (uint64_t)(uintptr_t)p, 0, p, plen, 0);
+    uint32_t x[7] = {target, (uint32_t)lvl, (uint32_t)xoff, (uint32_t)yoff, (uint32_t)w, (uint32_t)h, fmt};
+    emit_op(OP_COMP_TEX_SUB_IMG_2D, 7, x, 0, NULL, p, plen, 0);
 }
-void glTexParameteri(uint32_t t, uint32_t pn, int32_t p) { EMIT3("glTexParameteri", t, pn, p); }
+void glTexParameteri(uint32_t t, uint32_t pn, int32_t p) { emit_x3(OP_TEX_PARAM_I, t, pn, (uint32_t)p); }
 void glTexParameterf(uint32_t t, uint32_t pn, float p) {
-    emit_rec("glTexParameterf", t, pn, 0,0,0,0,0,0, f32_bits(p),0,0,0, 0,0, NULL, 0, 0);
+    uint32_t x[2] = {t, pn}; float f[1] = {p};
+    emit_op(OP_TEX_PARAM_F, 2, x, 1, f, NULL, 0, 0);
 }
-void glTexParameteriv(uint32_t t, uint32_t pn, const int32_t *p) {
-    emit_rec("glTexParameteriv", t, pn, 0,0,0,0,0,0, 0,0,0,0, 0,0, p, p ? 16 : 0, 0);
-}
+void glTexParameteriv(uint32_t t, uint32_t pn, const int32_t *p) { (void)t; (void)pn; (void)p; }
 void glTexStorage2D(uint32_t t, int32_t lvls, uint32_t ifmt, int32_t w, int32_t h) {
-    EMIT5("glTexStorage2D", t, lvls, ifmt, w, h);
+    emit_x5(OP_TEX_STOR_2D, t, (uint32_t)lvls, ifmt, (uint32_t)w, (uint32_t)h);
 }
 void glTexStorage2DEXT(uint32_t t, int32_t lvls, uint32_t ifmt, int32_t w, int32_t h) {
-    EMIT5("glTexStorage2DEXT", t, lvls, ifmt, w, h);
+    emit_x5(OP_TEX_STOR_2D, t, (uint32_t)lvls, ifmt, (uint32_t)w, (uint32_t)h);
 }
 void glTexStorage3D(uint32_t t, int32_t lvls, uint32_t ifmt, int32_t w, int32_t h, int32_t d) {
-    EMIT6("glTexStorage3D", t, lvls, ifmt, w, h, d);
+    emit_x6(OP_TEX_STOR_3D, t, (uint32_t)lvls, ifmt, (uint32_t)w, (uint32_t)h, (uint32_t)d);
 }
 void glTexStorage3DEXT(uint32_t t, int32_t lvls, uint32_t ifmt, int32_t w, int32_t h, int32_t d) {
-    EMIT6("glTexStorage3DEXT", t, lvls, ifmt, w, h, d);
+    emit_x6(OP_TEX_STOR_3D, t, (uint32_t)lvls, ifmt, (uint32_t)w, (uint32_t)h, (uint32_t)d);
 }
-void glGenerateMipmap(uint32_t t) { EMIT1("glGenerateMipmap", t); }
+void glGenerateMipmap(uint32_t t) { emit_x1(OP_GEN_MIPMAP, t); }
 
 /* ---- State / Clear / Viewport / Blend / Depth / Stencil / FBO ---- */
-void glClear(uint32_t mask) { EMIT1("glClear", mask); }
+void glClear(uint32_t mask) { emit_x1(OP_CLEAR, mask); }
 void glClearColor(float r, float g, float b, float a) {
-    emit_rec("glClearColor", 0,0,0,0,0,0,0,0, f32_bits(r), f32_bits(g), f32_bits(b), f32_bits(a), 0,0, NULL, 0, 0);
+    float f[4] = {r, g, b, a};
+    emit_op(OP_CLEAR_COLOR, 0, NULL, 4, f, NULL, 0, 0);
 }
 void glClearDepthf(float d) {
-    emit_rec("glClearDepthf", 0,0,0,0,0,0,0,0, f32_bits(d),0,0,0, 0,0, NULL, 0, 0);
+    float f[1] = {d};
+    emit_op(OP_CLEAR_DEPTH, 0, NULL, 1, f, NULL, 0, 0);
 }
-void glClearStencil(int32_t s) { EMIT1("glClearStencil", s); }
-void glViewport(int32_t x, int32_t y, int32_t w, int32_t h) { EMIT4("glViewport", x, y, w, h); }
-void glScissor(int32_t x, int32_t y, int32_t w, int32_t h) { EMIT4("glScissor", x, y, w, h); }
-void glEnable(uint32_t cap) { EMIT1("glEnable", cap); }
-void glDisable(uint32_t cap) { EMIT1("glDisable", cap); }
-void glDepthMask(uint8_t flag) { EMIT1("glDepthMask", flag); }
-void glDepthFunc(uint32_t fn) { EMIT1("glDepthFunc", fn); }
-void glColorMask(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { EMIT4("glColorMask", r, g, b, a); }
-void glBlendFunc(uint32_t s, uint32_t d) { EMIT2("glBlendFunc", s, d); }
-void glBlendFuncSeparate(uint32_t sr, uint32_t dr, uint32_t sa, uint32_t da) { EMIT4("glBlendFuncSeparate", sr, dr, sa, da); }
-void glBlendEquation(uint32_t m) { EMIT1("glBlendEquation", m); }
-void glBlendEquationSeparate(uint32_t mr, uint32_t ma) { EMIT2("glBlendEquationSeparate", mr, ma); }
+void glClearStencil(int32_t s) { emit_x1(OP_CLEAR_STENCIL, (uint32_t)s); }
+void glViewport(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (st_vp[0] == x && st_vp[1] == y && st_vp[2] == w && st_vp[3] == h) return;
+    st_vp[0] = x; st_vp[1] = y; st_vp[2] = w; st_vp[3] = h;
+    emit_x4(OP_VIEWPORT, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+}
+void glScissor(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (st_sc[0] == x && st_sc[1] == y && st_sc[2] == w && st_sc[3] == h) return;
+    st_sc[0] = x; st_sc[1] = y; st_sc[2] = w; st_sc[3] = h;
+    emit_x4(OP_SCISSOR, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+}
+void glEnable(uint32_t cap) {
+    int8_t *slot = cap_slot(cap);
+    if (slot) { if (*slot == 1) return; *slot = 1; }
+    emit_x1(OP_ENABLE, cap);
+}
+void glDisable(uint32_t cap) {
+    int8_t *slot = cap_slot(cap);
+    if (slot) { if (*slot == 0) return; *slot = 0; }
+    emit_x1(OP_DISABLE, cap);
+}
+void glDepthMask(uint8_t flag) {
+    int v = flag ? 1 : 0;
+    if (st_dmask == v) return;
+    st_dmask = v;
+    emit_x1(OP_DEPTH_MASK, (uint32_t)v);
+}
+void glDepthFunc(uint32_t fn) {
+    if (st_dfunc == (int)fn) return;
+    st_dfunc = (int)fn;
+    emit_x1(OP_DEPTH_FUNC, fn);
+}
+void glColorMask(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    int m = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
+    if (st_cmask == m) return;
+    st_cmask = m;
+    emit_x4(OP_COLOR_MASK, r ? 1u : 0u, g ? 1u : 0u, b ? 1u : 0u, a ? 1u : 0u);
+}
+void glBlendFunc(uint32_t s, uint32_t d) {
+    if (st_bfn[0] == s && st_bfn[1] == d && st_bfn[2] == s && st_bfn[3] == d) return;
+    st_bfn[0] = s; st_bfn[1] = d; st_bfn[2] = s; st_bfn[3] = d;
+    emit_x2(OP_BLEND_FUNC, s, d);
+}
+void glBlendFuncSeparate(uint32_t sr, uint32_t dr, uint32_t sa, uint32_t da) {
+    if (st_bfn[0] == sr && st_bfn[1] == dr && st_bfn[2] == sa && st_bfn[3] == da) return;
+    st_bfn[0] = sr; st_bfn[1] = dr; st_bfn[2] = sa; st_bfn[3] = da;
+    emit_x4(OP_BLEND_FUNC_SEP, sr, dr, sa, da);
+}
+void glBlendEquation(uint32_t m) {
+    if (st_beq[0] == m && st_beq[1] == m) return;
+    st_beq[0] = m; st_beq[1] = m;
+    emit_x1(OP_BLEND_EQ, m);
+}
+void glBlendEquationSeparate(uint32_t mr, uint32_t ma) {
+    if (st_beq[0] == mr && st_beq[1] == ma) return;
+    st_beq[0] = mr; st_beq[1] = ma;
+    emit_x2(OP_BLEND_EQ_SEP, mr, ma);
+}
 void glBlendColor(float r, float g, float b, float a) {
-    emit_rec("glBlendColor", 0,0,0,0,0,0,0,0, f32_bits(r), f32_bits(g), f32_bits(b), f32_bits(a), 0,0, NULL, 0, 0);
+    float f[4] = {r, g, b, a};
+    emit_op(OP_BLEND_COLOR, 0, NULL, 4, f, NULL, 0, 0);
 }
-void glStencilFunc(uint32_t fn, int32_t ref, uint32_t mask) { EMIT3("glStencilFunc", fn, ref, mask); }
-void glStencilFuncSeparate(uint32_t face, uint32_t fn, int32_t ref, uint32_t mask) { EMIT4("glStencilFuncSeparate", face, fn, ref, mask); }
-void glStencilOp(uint32_t sf, uint32_t df, uint32_t dp) { EMIT3("glStencilOp", sf, df, dp); }
-void glStencilOpSeparate(uint32_t face, uint32_t sf, uint32_t df, uint32_t dp) { EMIT4("glStencilOpSeparate", face, sf, df, dp); }
-void glStencilMask(uint32_t mask) { EMIT1("glStencilMask", mask); }
-void glStencilMaskSeparate(uint32_t face, uint32_t mask) { EMIT2("glStencilMaskSeparate", face, mask); }
-void glCullFace(uint32_t m) { EMIT1("glCullFace", m); }
-void glFrontFace(uint32_t m) { EMIT1("glFrontFace", m); }
-void glLineWidth(float w) { emit_rec("glLineWidth", 0,0,0,0,0,0,0,0, f32_bits(w),0,0,0, 0,0, NULL, 0, 0); }
+void glStencilFunc(uint32_t fn, int32_t ref, uint32_t mask) { emit_x3(OP_STENCIL_FUNC, fn, (uint32_t)ref, mask); }
+void glStencilFuncSeparate(uint32_t face, uint32_t fn, int32_t ref, uint32_t mask) { emit_x4(OP_STENCIL_FUNC_SEP, face, fn, (uint32_t)ref, mask); }
+void glStencilOp(uint32_t sf, uint32_t df, uint32_t dp) { emit_x3(OP_STENCIL_OP, sf, df, dp); }
+void glStencilOpSeparate(uint32_t face, uint32_t sf, uint32_t df, uint32_t dp) { emit_x4(OP_STENCIL_OP_SEP, face, sf, df, dp); }
+void glStencilMask(uint32_t mask) { emit_x1(OP_STENCIL_MASK, mask); }
+void glStencilMaskSeparate(uint32_t face, uint32_t mask) { emit_x2(OP_STENCIL_MASK_SEP, face, mask); }
+void glCullFace(uint32_t m) {
+    if (st_cull == (int)m) return;
+    st_cull = (int)m;
+    emit_x1(OP_CULL_FACE, m);
+}
+void glFrontFace(uint32_t m) {
+    if (st_fface == (int)m) return;
+    st_fface = (int)m;
+    emit_x1(OP_FRONT_FACE, m);
+}
+void glLineWidth(float w) { float f[1] = {w}; emit_op(OP_LINE_WIDTH, 0, NULL, 1, f, NULL, 0, 0); }
 void glPixelStorei(uint32_t pn, int32_t p) {
     if (pn == 0x0CF5) g_unpack_align = p;
-    EMIT2("glPixelStorei", pn, p);
+    emit_x2(OP_PIXEL_STORE_I, pn, (uint32_t)p);
 }
-void glPolygonOffset(float f, float u) {
-    emit_rec("glPolygonOffset", 0,0,0,0,0,0,0,0, f32_bits(f), f32_bits(u),0,0, 0,0, NULL, 0, 0);
-}
-void glSampleCoverage(float v, uint8_t inv) {
-    emit_rec("glSampleCoverage", inv,0,0,0,0,0,0,0, f32_bits(v),0,0,0, 0,0, NULL, 0, 0);
-}
-void glHint(uint32_t t, uint32_t m) { EMIT2("glHint", t, m); }
+void glPolygonOffset(float f0, float u) { float f[2] = {f0, u}; emit_op(OP_POLY_OFFSET, 0, NULL, 2, f, NULL, 0, 0); }
+void glSampleCoverage(float v, uint8_t inv) { uint32_t x[1] = {inv}; float f[1] = {v}; emit_op(OP_SAMPLE_COV, 1, x, 1, f, NULL, 0, 0); }
+void glHint(uint32_t t, uint32_t m) { emit_x2(OP_HINT, t, m); }
 void glFramebufferTexture2D(uint32_t t, uint32_t a, uint32_t tt, uint32_t tx, int32_t lvl) {
-    EMIT5("glFramebufferTexture2D", t, a, tt, tx, lvl);
+    emit_x5(OP_FB_TEX_2D, t, a, tt, tx, (uint32_t)lvl);
 }
 void glRenderbufferStorage(uint32_t t, uint32_t ifmt, int32_t w, int32_t h) {
-    EMIT4("glRenderbufferStorage", t, ifmt, w, h);
+    emit_x4(OP_RB_STOR, t, ifmt, (uint32_t)w, (uint32_t)h);
 }
 void glRenderbufferStorageMultisample(uint32_t t, int32_t s, uint32_t ifmt, int32_t w, int32_t h) {
-    EMIT5("glRenderbufferStorageMultisample", t, s, ifmt, w, h);
+    emit_x5(OP_RB_STOR_MS, t, (uint32_t)s, ifmt, (uint32_t)w, (uint32_t)h);
 }
 void glRenderbufferStorageMultisampleEXT(uint32_t t, int32_t s, uint32_t ifmt, int32_t w, int32_t h) {
-    EMIT5("glRenderbufferStorageMultisampleEXT", t, s, ifmt, w, h);
+    emit_x5(OP_RB_STOR_MS, t, (uint32_t)s, ifmt, (uint32_t)w, (uint32_t)h);
 }
 void glFramebufferRenderbuffer(uint32_t t, uint32_t a, uint32_t rbt, uint32_t rb) {
-    EMIT4("glFramebufferRenderbuffer", t, a, rbt, rb);
+    emit_x4(OP_FB_RB, t, a, rbt, rb);
 }
-void glFinish(void) { emit_rec("glFinish", 0,0,0,0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 1); }
-void glFlush(void) { emit_rec("glFlush", 0,0,0,0,0,0,0,0, 0,0,0,0, 0,0, NULL, 0, 1); }
+/* Avoid synchronous GPU pipeline stalls and mid-frame vsock flushes on mobile */
+void glFinish(void) {}
+void glFlush(void) {}
 
 /* ---- Uniforms ---- */
-void glUniform1i(int32_t loc, int32_t v0) { EMIT2("glUniform1i", loc, v0); }
-void glUniform2i(int32_t loc, int32_t v0, int32_t v1) { EMIT3("glUniform2i", loc, v0, v1); }
-void glUniform3i(int32_t loc, int32_t v0, int32_t v1, int32_t v2) { EMIT4("glUniform3i", loc, v0, v1, v2); }
-void glUniform4i(int32_t loc, int32_t v0, int32_t v1, int32_t v2, int32_t v3) { EMIT5("glUniform4i", loc, v0, v1, v2, v3); }
+void glUniform1i(int32_t loc, int32_t v0) { emit_x2(OP_UNI_1I, (uint32_t)loc, (uint32_t)v0); }
+void glUniform2i(int32_t loc, int32_t v0, int32_t v1) { emit_x3(OP_UNI_2I, (uint32_t)loc, (uint32_t)v0, (uint32_t)v1); }
+void glUniform3i(int32_t loc, int32_t v0, int32_t v1, int32_t v2) { emit_x4(OP_UNI_3I, (uint32_t)loc, (uint32_t)v0, (uint32_t)v1, (uint32_t)v2); }
+void glUniform4i(int32_t loc, int32_t v0, int32_t v1, int32_t v2, int32_t v3) { emit_x5(OP_UNI_4I, (uint32_t)loc, (uint32_t)v0, (uint32_t)v1, (uint32_t)v2, (uint32_t)v3); }
 
 void glUniform1f(int32_t loc, float v0) {
-    emit_rec("glUniform1f", (uint64_t)(uint32_t)loc, 0,0,0,0,0,0,0, f32_bits(v0),0,0,0, 0,0, NULL, 0, 0);
+    uint32_t x[1] = {(uint32_t)loc}; float f[1] = {v0};
+    emit_op(OP_UNI_1F, 1, x, 1, f, NULL, 0, 0);
 }
 void glUniform2f(int32_t loc, float v0, float v1) {
-    emit_rec("glUniform2f", (uint64_t)(uint32_t)loc, 0,0,0,0,0,0,0, f32_bits(v0), f32_bits(v1),0,0, 0,0, NULL, 0, 0);
+    uint32_t x[1] = {(uint32_t)loc}; float f[2] = {v0, v1};
+    emit_op(OP_UNI_2F, 1, x, 2, f, NULL, 0, 0);
 }
 void glUniform3f(int32_t loc, float v0, float v1, float v2) {
-    emit_rec("glUniform3f", (uint64_t)(uint32_t)loc, 0,0,0,0,0,0,0, f32_bits(v0), f32_bits(v1), f32_bits(v2),0, 0,0, NULL, 0, 0);
+    uint32_t x[1] = {(uint32_t)loc}; float f[3] = {v0, v1, v2};
+    emit_op(OP_UNI_3F, 1, x, 3, f, NULL, 0, 0);
 }
 void glUniform4f(int32_t loc, float v0, float v1, float v2, float v3) {
-    emit_rec("glUniform4f", (uint64_t)(uint32_t)loc, 0,0,0,0,0,0,0, f32_bits(v0), f32_bits(v1), f32_bits(v2), f32_bits(v3), 0,0, NULL, 0, 0);
+    uint32_t x[1] = {(uint32_t)loc}; float f[4] = {v0, v1, v2, v3};
+    emit_op(OP_UNI_4F, 1, x, 4, f, NULL, 0, 0);
 }
 
-static void emit_univ(const char *nm, int32_t loc, int32_t cnt, const void *v, int comps) {
+static void emit_univ(uint8_t op, int32_t loc, int32_t cnt, const void *v, int comps) {
     if (cnt <= 0 || !v) return;
-    emit_rec(nm, (uint64_t)(uint32_t)loc, (uint64_t)cnt, 0,0,0,0,0,0, 0,0,0,0, 0,0, v, (uint32_t)(cnt * comps * 4), 0);
+    uint32_t x[1] = {(uint32_t)loc};
+    emit_op(op, 1, x, 0, NULL, v, (uint32_t)(cnt * comps * 4), 0);
 }
-void glUniform1iv(int32_t l, int32_t c, const int32_t *v) { emit_univ("glUniform1iv", l, c, v, 1); }
-void glUniform2iv(int32_t l, int32_t c, const int32_t *v) { emit_univ("glUniform2iv", l, c, v, 2); }
-void glUniform3iv(int32_t l, int32_t c, const int32_t *v) { emit_univ("glUniform3iv", l, c, v, 3); }
-void glUniform4iv(int32_t l, int32_t c, const int32_t *v) { emit_univ("glUniform4iv", l, c, v, 4); }
-void glUniform1fv(int32_t l, int32_t c, const float *v) { emit_univ("glUniform1fv", l, c, v, 1); }
-void glUniform2fv(int32_t l, int32_t c, const float *v) { emit_univ("glUniform2fv", l, c, v, 2); }
-void glUniform3fv(int32_t l, int32_t c, const float *v) { emit_univ("glUniform3fv", l, c, v, 3); }
-void glUniform4fv(int32_t l, int32_t c, const float *v) { emit_univ("glUniform4fv", l, c, v, 4); }
+void glUniform1iv(int32_t l, int32_t c, const int32_t *v) { emit_univ(OP_UNI_1IV, l, c, v, 1); }
+void glUniform2iv(int32_t l, int32_t c, const int32_t *v) { emit_univ(OP_UNI_2IV, l, c, v, 2); }
+void glUniform3iv(int32_t l, int32_t c, const int32_t *v) { emit_univ(OP_UNI_3IV, l, c, v, 3); }
+void glUniform4iv(int32_t l, int32_t c, const int32_t *v) { emit_univ(OP_UNI_4IV, l, c, v, 4); }
+void glUniform1fv(int32_t l, int32_t c, const float *v) { emit_univ(OP_UNI_1FV, l, c, v, 1); }
+void glUniform2fv(int32_t l, int32_t c, const float *v) { emit_univ(OP_UNI_2FV, l, c, v, 2); }
+void glUniform3fv(int32_t l, int32_t c, const float *v) { emit_univ(OP_UNI_3FV, l, c, v, 3); }
+void glUniform4fv(int32_t l, int32_t c, const float *v) { emit_univ(OP_UNI_4FV, l, c, v, 4); }
 
 void glUniformMatrix2fv(int32_t l, int32_t c, uint8_t tr, const float *v) {
     if (c <= 0 || !v) return;
-    emit_rec("glUniformMatrix2fv", (uint64_t)(uint32_t)l, (uint64_t)c, tr, 0,0,0,0,0, 0,0,0,0, 0,0, v, (uint32_t)(c * 4 * 4), 0);
+    uint32_t x[2] = {(uint32_t)l, tr};
+    emit_op(OP_UNI_MAT2, 2, x, 0, NULL, v, (uint32_t)(c * 4 * 4), 0);
 }
 void glUniformMatrix3fv(int32_t l, int32_t c, uint8_t tr, const float *v) {
     if (c <= 0 || !v) return;
-    emit_rec("glUniformMatrix3fv", (uint64_t)(uint32_t)l, (uint64_t)c, tr, 0,0,0,0,0, 0,0,0,0, 0,0, v, (uint32_t)(c * 9 * 4), 0);
+    uint32_t x[2] = {(uint32_t)l, tr};
+    emit_op(OP_UNI_MAT3, 2, x, 0, NULL, v, (uint32_t)(c * 9 * 4), 0);
 }
 void glUniformMatrix4fv(int32_t l, int32_t c, uint8_t tr, const float *v) {
     if (c <= 0 || !v) return;
-    emit_rec("glUniformMatrix4fv", (uint64_t)(uint32_t)l, (uint64_t)c, tr, 0,0,0,0,0, 0,0,0,0, 0,0, v, (uint32_t)(c * 16 * 4), 0);
+    uint32_t x[2] = {(uint32_t)l, tr};
+    emit_op(OP_UNI_MAT4, 2, x, 0, NULL, v, (uint32_t)(c * 16 * 4), 0);
 }
 
 /* ---- Misc queries & stubs ---- */
@@ -1052,7 +1200,8 @@ void glBlitFramebuffer(int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                        int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
                        uint32_t mask, uint32_t filter) {
     int32_t coords[8] = {sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1};
-    emit_rec("glBlitFramebuffer", mask, filter, 0,0,0,0,0,0, 0,0,0,0, 0,0, coords, sizeof(coords), 0);
+    uint32_t x[2] = {mask, filter};
+    emit_op(OP_BLIT_FB, 2, x, 0, NULL, coords, sizeof(coords), 0);
 }
 void glBlitFramebufferNV(int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                          int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
@@ -1065,10 +1214,12 @@ void glCopyImageSubData(void) {}
 void glCopyImageSubDataEXT(void) {}
 void glCopyImageSubDataOES(void) {}
 void glCopyTexImage2D(uint32_t t, int32_t lvl, uint32_t ifmt, int32_t x, int32_t y, int32_t w, int32_t h, int32_t b) {
-    emit_rec("glCopyTexImage2D", t, (uint64_t)lvl, ifmt, (uint64_t)x, (uint64_t)y, (uint64_t)w, (uint64_t)h, (uint64_t)b, 0,0,0,0, 0,0, NULL, 0, 0);
+    uint32_t xs[8] = {t, (uint32_t)lvl, ifmt, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, (uint32_t)b};
+    emit_op(OP_COPY_TEX_IMG_2D, 8, xs, 0, NULL, NULL, 0, 0);
 }
 void glCopyTexSubImage2D(uint32_t t, int32_t lvl, int32_t xo, int32_t yo, int32_t x, int32_t y, int32_t w, int32_t h) {
-    emit_rec("glCopyTexSubImage2D", t, (uint64_t)lvl, (uint64_t)xo, (uint64_t)yo, (uint64_t)x, (uint64_t)y, (uint64_t)w, (uint64_t)h, 0,0,0,0, 0,0, NULL, 0, 0);
+    uint32_t xs[8] = {t, (uint32_t)lvl, (uint32_t)xo, (uint32_t)yo, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
+    emit_op(OP_COPY_TEX_SUB_IMG_2D, 8, xs, 0, NULL, NULL, 0, 0);
 }
 void glDebugMessageCallback(void) {}
 void glDebugMessageCallbackKHR(void) {}
@@ -1086,7 +1237,7 @@ void glDispatchCompute(void) {}
 void glDispatchComputeIndirect(void) {}
 void glDrawArraysIndirect(void) {}
 void glDrawBuffers(int32_t n, const uint32_t *bufs) {
-    if (n > 0 && bufs) emit_rec("glDrawBuffers", (uint64_t)n, 0,0,0,0,0,0,0, 0,0,0,0, 0,0, bufs, (uint32_t)(n * 4), 0);
+    if (n > 0 && bufs) emit_op(OP_DRAW_BUFS, 0, NULL, 0, NULL, bufs, (uint32_t)(n * 4), 0);
 }
 void glDrawBuffersEXT(int32_t n, const uint32_t *bufs) { glDrawBuffers(n, bufs); }
 void glDrawBuffersNV(int32_t n, const uint32_t *bufs) { glDrawBuffers(n, bufs); }
@@ -1156,8 +1307,8 @@ void glProgramUniformMatrix4x3fv(void) {}
 void glPushDebugGroup(void) {}
 void glPushDebugGroupKHR(void) {}
 void glPushGroupMarkerEXT(void) {}
-void glReadBuffer(uint32_t src) { EMIT1("glReadBuffer", src); }
-void glReadBufferNV(uint32_t src) { EMIT1("glReadBuffer", src); }
+void glReadBuffer(uint32_t src) { emit_x1(OP_READ_BUF, src); }
+void glReadBufferNV(uint32_t src) { emit_x1(OP_READ_BUF, src); }
 void glReadPixels(void) {}
 void glRenderbufferStorageMultisampleAPPLE(void) {}
 void glRenderbufferStorageMultisampleIMG(void) {}

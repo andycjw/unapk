@@ -1,0 +1,19 @@
+{
+  "id": "terra-battle",
+  "name": "Terra Battle 5.5.7",
+  "package": "com.mistwalkercorp.guardians",
+  "version": "5.5.7",
+  "versionCode": 170,
+  "width": 720,
+  "height": 1280,
+  "memoryMiB": 1536,
+  "saveDbName": "unapk-terra-battle-v1",
+  "saveSizeMiB": 256,
+  "hasCaCert": true,
+  "tbProbe": true,
+  "portMap": {
+    "443": 9443,
+    "80": 8080
+  },
+  "tlsTargets": [9443]
+}

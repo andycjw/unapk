@@ -1,0 +1,3 @@
+[submodule "profiles/terra-battle/reTB"]
+	path = profiles/terra-battle/reTB
+	url = https://codeberg.org/WkmKsk/reTB

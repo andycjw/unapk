@@ -1,0 +1,12 @@
+node_modules/
+build/
+*.apk
+*.img
+*.img.new
+*.erofs
+*.wasm
+*.der
+*.pem
+*.log
+.DS_Store
+._*

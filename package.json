@@ -1,0 +1,16 @@
+{
+  "name": "unapk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run unmodified ARM64 Unity/native Android APKs in Chrome via unkernel (Linux-in-Wasm) + Android Bionic + WebGL2 + Web Audio",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "unkernel": "0.2.0-261126-fd204d3"
+  },
+  "scripts": {
+    "start": "bash scripts/start.sh terra-battle"
+  }
+}

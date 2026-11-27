@@ -40,6 +40,7 @@ extern char *strstr(const char *h, const char *n);
 extern char *getenv(const char *name);
 extern long strtol(const char *nptr, char **endptr, int base);
 extern int clock_gettime(int clk_id, struct timespec *tp);
+extern int clock_nanosleep(int clk_id, int flags, const struct timespec *req, struct timespec *rem);
 extern int usleep(unsigned int usec);
 extern long sysconf(int name);
 extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
@@ -129,6 +130,7 @@ static void init_app_config(void) {
 }
 
 #define CLOCK_MONOTONIC 1
+#define TIMER_ABSTIME 1
 #define RTLD_NOW 2
 
 int main(int argc, char **argv, char **envp);
@@ -152,6 +154,14 @@ static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* unkernel: a relative nanosleep/usleep costs ~800us/call while
+   clock_nanosleep(TIMER_ABSTIME) costs ~1us — use it for all paced waits. */
+static void sleep_abs_ms(double deadline_ms) {
+    double sec = deadline_ms / 1000.0;
+    struct timespec ts = { (long)sec, (long)((sec - (long)sec) * 1000000000.0) };
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0 && now_ms() < deadline_ms) {}
 }
 
 static void mkdirs_p(const char *path) {
@@ -2856,7 +2866,7 @@ static void *looper_thread_fn(void *arg) {
             if (next_vsync_ms <= 0.0 || now - next_vsync_ms > 100.0) next_vsync_ms = now + period;
             else next_vsync_ms += period;
             if (next_vsync_ms > now) {
-                usleep((unsigned int)((next_vsync_ms - now) * 1000.0));
+                sleep_abs_ms(next_vsync_ms);
             }
             while (g_paused) { usleep(50000); next_vsync_ms = 0.0; }
         }
@@ -3367,7 +3377,7 @@ int main(int argc, char **argv, char **envp) {
             double fms = now_ms() - ft0;
             double budget = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps - 0.5) : 15.0;
             if (budget < 7.0) budget = 7.0;
-            if (fms < budget) usleep((unsigned int)((budget - fms) * 1000.0));
+            if (fms < budget) sleep_abs_ms(ft0 + budget);
         } else if (nframes > 0) {
             usleep(1000);
         }

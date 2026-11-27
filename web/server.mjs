@@ -6,6 +6,7 @@ import path from "node:path";
 import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -37,6 +38,7 @@ if (process.env.UNAPK_PORTMAP) {
   }
 }
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const gzCache = new Map();
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -194,17 +196,37 @@ const srv = http.createServer((req, res) => {
   const ext = path.extname(full);
   const ct = MIME[ext] || "application/octet-stream";
   const cacheable = ext === ".img" || ext === ".erofs" || ext === ".wasm";
-  const etag = `"${st.size}-${Math.floor(st.mtimeMs)}"`;
+  const compressible = ext === ".wasm" || ext === ".mjs" || ext === ".js" || ext === ".html" || ext === ".json" || ext === ".css";
+  const range = req.headers.range;
+  const wantsGzip = !range && compressible && /\bgzip\b/i.test(req.headers["accept-encoding"] || "");
+  const etag = `"${st.size}-${Math.floor(st.mtimeMs)}${wantsGzip ? "-gz" : ""}"`;
   const baseHeaders = {
     ...ISOLATE_HEADERS,
     "Cache-Control": cacheable ? "public, max-age=3600" : "no-store",
     "Content-Type": ct,
     "Accept-Ranges": "bytes",
     "ETag": etag,
+    ...(compressible ? { "Vary": "Accept-Encoding" } : {}),
   };
-  if (cacheable && req.headers["if-none-match"] === etag && !req.headers.range) {
+  if (cacheable && req.headers["if-none-match"] === etag && !range) {
     res.writeHead(304, baseHeaders);
     return res.end();
+  }
+  if (wantsGzip) {
+    const cacheKey = `${full}:${st.size}:${Math.floor(st.mtimeMs)}`;
+    let gz = gzCache.get(cacheKey);
+    if (!gz) {
+      if (gzCache.size > 32) gzCache.clear();
+      gz = zlib.gzipSync(fs.readFileSync(full), { level: 6 });
+      gzCache.set(cacheKey, gz);
+    }
+    const gzHeaders = { ...baseHeaders, "Content-Encoding": "gzip", "Content-Length": String(gz.length) };
+    if (req.method === "HEAD") {
+      res.writeHead(200, gzHeaders);
+      return res.end();
+    }
+    res.writeHead(200, gzHeaders);
+    return res.end(gz);
   }
   if (req.method === "HEAD") {
     res.writeHead(200, { ...baseHeaders, "Content-Length": String(st.size) });
@@ -216,7 +238,6 @@ const srv = http.createServer((req, res) => {
     rs.on("error", () => { if (!res.destroyed) res.destroy(); });
     rs.pipe(res);
   };
-  const range = req.headers.range;
   if (range) {
     const m = range.match(/^bytes=(\d*)-(\d*)$/);
     if (!m) {

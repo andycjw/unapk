@@ -722,7 +722,33 @@ function ensureAudioContext(sampleRate = 48000) {
   return audioCtx;
 }
 
+let pageHidden = document.hidden;
+
+function syncBackgroundState(hidden) {
+  pageHidden = !!hidden;
+  state.paused = pageHidden;
+  if (pageHidden) {
+    sendInput(7);
+    if (audioCtx && audioCtx.state === "running") {
+      audioCtx.suspend().catch(() => {});
+    }
+    if (persist && window.__UNAPK?.vm) {
+      window.__UNAPK.vm.sync().catch(() => {});
+    }
+  } else {
+    nextAudioTime = 0;
+    sendInput(8);
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+}
+document.addEventListener("visibilitychange", () => syncBackgroundState(document.hidden));
+window.addEventListener("pagehide", () => syncBackgroundState(true));
+window.addEventListener("pageshow", () => { if (!document.hidden) syncBackgroundState(false); });
+
 function unlockAudio() {
+  if (pageHidden) return;
   ensureAudioContext(audioStats.sampleRate || 48000);
 }
 window.addEventListener("pointerdown", unlockAudio, { passive: true });
@@ -804,7 +830,7 @@ async function handleAudioConn(conn) {
         if (peak > audioStats.peakAmp) audioStats.peakAmp = +peak.toFixed(4);
 
         const ac = audioCtx || ensureAudioContext(rate);
-        if (ac && ac.state === "running" && audioGain) {
+        if (!pageHidden && ac && ac.state === "running" && audioGain) {
           const ab = ac.createBuffer(ch, frameCount, rate);
           for (let c = 0; c < ch; c++) ab.copyToChannel(channelsData[c], c);
           const src = ac.createBufferSource();
@@ -849,6 +875,7 @@ function sendInput(kind, x = 0, y = 0, text = "") {
 async function handleInputConn(conn) {
   log("[vsock:5002] input/control connected");
   inputWriter = conn.writable.getWriter();
+  if (pageHidden) sendInput(7);
   const reader = conn.readable.getReader();
   let rem = "";
   try {
@@ -872,6 +899,9 @@ async function handleInputConn(conn) {
             state.frame = msg.frame;
             state.gtype = msg.gtype;
             if (typeof msg.objs === "number") state.objs = msg.objs;
+          } else if (msg.t === "paused") {
+            state.paused = !!msg.paused;
+            log(`[lifecycle] ${state.paused ? "paused (background)" : "resumed (foreground)"}`);
           } else if (msg.t === "softinput") {
             state.softInputOpen = !!msg.open;
             state.softInputText = msg.text || "";
@@ -992,6 +1022,7 @@ window.__UNAPK = {
   },
   back() { sendInput(5); },
   dump() { sendInput(6); },
+  setPaused(p) { syncBackgroundState(!!p); },
   pixels() {
     const t = document.createElement("canvas");
     t.width = cv.width; t.height = cv.height;
@@ -1040,8 +1071,9 @@ try {
         setBootStatus(`Starting worker (JSPI=${p.jspi})...`, true);
       } else if (p.stage === "download") {
         const mb = (p.loaded / 1048576).toFixed(1);
-        const tot = p.total ? ` / ${(p.total / 1048576).toFixed(1)} MB` : "";
-        const pct = p.total ? Math.round((p.loaded / p.total) * 100) : -1;
+        const hasValidTotal = p.total > 0 && p.loaded <= p.total;
+        const tot = hasValidTotal ? ` / ${(p.total / 1048576).toFixed(1)} MB` : " MB";
+        const pct = hasValidTotal ? Math.round((p.loaded / p.total) * 100) : -1;
         const msg = `Downloading ${p.what}: ${mb}${tot}${pct >= 0 ? ` (${pct}%)` : ""}`;
         const now = performance.now();
         const shouldLog = p.done || (pct >= 0 && pct - lastDlPct >= 20) || (now - lastDlLogTs > 2500);

@@ -2788,6 +2788,8 @@ static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     return 0;
 }
 
+static volatile int g_paused = 0;
+
 static void *looper_thread_fn(void *arg) {
     (void)arg;
     for (;;) {
@@ -2801,6 +2803,7 @@ static void *looper_thread_fn(void *arg) {
 
         if (item.kind == LOOP_VSYNC) {
             usleep(16000);
+            while (g_paused) usleep(50000);
         }
         lock();
         void *proxy = NULL;
@@ -3201,7 +3204,28 @@ int main(int argc, char **argv, char **envp) {
             } else if (ev.kind == 6) {
                 do_ui_log = 1;
                 g_last_tree_sel = 0;
+            } else if (ev.kind == 7) {
+                if (!g_paused) {
+                    g_paused = 1;
+                    dprintf(1, "[unity_host] background pause\n");
+                    if (fn_nativeFocusChanged) fn_nativeFocusChanged(&g_jni_env, g_unity_player, 0);
+                    if (fn_nativePause) fn_nativePause(&g_jni_env, g_unity_player);
+                    input_send_json("{\"t\":\"paused\",\"paused\":true}");
+                }
+            } else if (ev.kind == 8) {
+                if (g_paused) {
+                    g_paused = 0;
+                    dprintf(1, "[unity_host] foreground resume\n");
+                    if (fn_nativeResume) fn_nativeResume(&g_jni_env, g_unity_player);
+                    if (fn_nativeFocusChanged) fn_nativeFocusChanged(&g_jni_env, g_unity_player, 1);
+                    input_send_json("{\"t\":\"paused\",\"paused\":false}");
+                }
             }
+        }
+        if (g_paused) {
+            usleep(50000);
+            if (nframes > 0) i--;
+            continue;
         }
 
         int r = fn_nativeRender ? fn_nativeRender(&g_jni_env, g_unity_player) : -1;

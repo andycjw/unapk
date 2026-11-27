@@ -191,17 +191,31 @@ const srv = http.createServer((req, res) => {
     res.writeHead(404, ISOLATE_HEADERS);
     return res.end("not found");
   }
-  const ct = MIME[path.extname(full)] || "application/octet-stream";
+  const ext = path.extname(full);
+  const ct = MIME[ext] || "application/octet-stream";
+  const cacheable = ext === ".img" || ext === ".erofs" || ext === ".wasm";
+  const etag = `"${st.size}-${Math.floor(st.mtimeMs)}"`;
   const baseHeaders = {
     ...ISOLATE_HEADERS,
+    "Cache-Control": cacheable ? "public, max-age=3600" : "no-store",
     "Content-Type": ct,
     "Accept-Ranges": "bytes",
-    "ETag": `"${st.size}-${Math.floor(st.mtimeMs)}"`,
+    "ETag": etag,
   };
+  if (cacheable && req.headers["if-none-match"] === etag && !req.headers.range) {
+    res.writeHead(304, baseHeaders);
+    return res.end();
+  }
   if (req.method === "HEAD") {
     res.writeHead(200, { ...baseHeaders, "Content-Length": String(st.size) });
     return res.end();
   }
+  const pipeFile = (opts) => {
+    const rs = fs.createReadStream(full, opts);
+    res.on("close", () => rs.destroy());
+    rs.on("error", () => { if (!res.destroyed) res.destroy(); });
+    rs.pipe(res);
+  };
   const range = req.headers.range;
   if (range) {
     const m = range.match(/^bytes=(\d*)-(\d*)$/);
@@ -220,12 +234,17 @@ const srv = http.createServer((req, res) => {
       "Content-Range": `bytes ${start}-${end}/${st.size}`,
       "Content-Length": String(end - start + 1),
     });
-    fs.createReadStream(full, { start, end }).pipe(res);
+    pipeFile({ start, end });
     return;
   }
   res.writeHead(200, { ...baseHeaders, "Content-Length": String(st.size) });
-  fs.createReadStream(full).pipe(res);
+  pipeFile();
 });
+
+// Prevent keep-alive close races behind Go/HTTP2 reverse proxies (e.g. Tailscale Funnel)
+srv.keepAliveTimeout = 65000;
+srv.headersTimeout = 66000;
+srv.requestTimeout = 0;
 
 // ---- Minimal RFC6455 binary WebSocket -> local TCP raw byte pipe on /tcp/<port> ----
 function sendWsFrame(sock, opcode, payload) {

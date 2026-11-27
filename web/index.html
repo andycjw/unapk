@@ -912,7 +912,7 @@ window.__UNAPK = {
 };
 
 try {
-  const disks = [{ kind: "http", url: "/build/work.img", readOnly: true }];
+  const disks = [{ kind: "http", url: "/build/work.img", readOnly: true, chunkSize: 1024 * 1024 }];
   if (persist) {
     disks.push({
       kind: "data",
@@ -922,13 +922,15 @@ try {
       size: (profile.saveSizeMiB || 256) * 1024 * 1024,
     });
   }
+  const defaultMem = isMobileDevice ? Math.min(1024, profile.memoryMiB || 1024) : (profile.memoryMiB || 1536);
+  const memoryMiB = Number(params.get("mem") || defaultMem);
   const t0 = performance.now();
   const vm = await createKernel({
     kernel: "/unkernel/unkernel.wasm",
     distro: "/alpine.erofs",
     worker: true,
     cpus,
-    memoryMiB: profile.memoryMiB || 1536,
+    memoryMiB,
     disks,
     log: (m) => log(`[vm] ${m}`),
   });

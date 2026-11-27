@@ -22,7 +22,7 @@ extern int connect(int fd, const void *addr, uint32_t addrlen);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int close(int fd);
 extern int clock_gettime(int clk_id, struct timespec *tp);
-extern int usleep(unsigned int usec);
+extern int clock_nanosleep(int clk_id, int flags, const struct timespec *req, struct timespec *rem);
 extern long sysconf(int name);
 extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
 extern int pthread_mutex_init(void *m, const void *attr);
@@ -34,6 +34,7 @@ extern int pthread_cond_signal(void *c);
 extern int pthread_create(pthread_t *thr, const void *attr, void *(*fn)(void *), void *arg);
 
 #define CLOCK_MONOTONIC 1
+#define TIMER_ABSTIME 1
 #define AF_VSOCK 40
 #define SOCK_STREAM 1
 #define VMADDR_CID_HOST 2
@@ -280,9 +281,24 @@ static void *audio_pump_thread(void *arg) {
     for (;;) {
         pthread_mutex_lock(pl->mtx);
         while (pl->alive && (pl->play_state != SL_PLAYSTATE_PLAYING || pl->q_count == 0)) {
+            if (burst_bytes > 0) {
+                uint32_t r0 = pl->sample_rate ? pl->sample_rate : 48000;
+                uint16_t c0 = pl->channels ? pl->channels : 2;
+                uint16_t b0 = pl->bits ? pl->bits : 16;
+                if (pl->vsock_fd >= 0) {
+                    memcpy(pl->tx_pkt + 0, &r0, 4);
+                    memcpy(pl->tx_pkt + 4, &c0, 2);
+                    memcpy(pl->tx_pkt + 6, &b0, 2);
+                    memcpy(pl->tx_pkt + 8, &burst_bytes, 4);
+                    if (vsock_write_all(pl->vsock_fd, pl->tx_pkt, 12 + burst_bytes) != 0) {
+                        close(pl->vsock_fd);
+                        pl->vsock_fd = -1;
+                    }
+                }
+                burst_bytes = 0;
+            }
             pthread_cond_wait(pl->cond, pl->mtx);
             next_us = mono_us();
-            burst_bytes = 0;
         }
         if (!pl->alive) {
             pthread_mutex_unlock(pl->mtx);
@@ -337,7 +353,7 @@ static void *audio_pump_thread(void *arg) {
                     (unsigned long)total_chunks, sz, frames, (unsigned long)dur_us);
         }
 
-        /* Flush & pace once per ~42.7ms DMA burst (8x fewer vsock syscalls, 4x fewer timer wakeups) */
+        /* Flush once per ~42.7ms DMA burst (8x fewer vsock syscalls) */
         if (burst_bytes >= AUDIO_BURST_BYTES) {
             if (pl->vsock_fd >= 0) {
                 memcpy(pl->tx_pkt + 0, &rate, 4);
@@ -350,14 +366,20 @@ static void *audio_pump_thread(void *arg) {
                 }
             }
             burst_bytes = 0;
-            uint64_t now = mono_us();
-            if (next_us > now) {
-                uint64_t wait = next_us - now;
-                if (wait > 120000) { wait = 120000; next_us = now + wait; }
-                usleep((unsigned int)wait);
-            } else if (now - next_us > 200000) {
-                next_us = now;
-            }
+        }
+
+        /* Pace to real-time wall clock before invoking FMOD's buffer-done callback.
+           The callback must fire at the buffer-consumption rate: firing it in
+           bursts starves FMOD's mixer, which then resubmits stale buffers. */
+        uint64_t now = mono_us();
+        if (next_us > now) {
+            if (next_us > now + 100000) next_us = now + 100000;
+            /* clock_nanosleep(TIMER_ABSTIME) takes unkernel's fast timer path:
+               ~1us overhead vs ~800us for a relative nanosleep/usleep. */
+            struct timespec ts = { (long)(next_us / 1000000), (long)((next_us % 1000000) * 1000) };
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0 && mono_us() < next_us) {}
+        } else if (now - next_us > 200000) {
+            next_us = now;
         }
 
         if (cb && pl->alive) {

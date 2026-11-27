@@ -34,7 +34,7 @@ unapk/
 ├── scripts/
 │   ├── run_guest.mjs                 # Node unkernel runner (Bionic extract + Alpine gcc compile)
 │   ├── patch_bionic_tbi.py           # 24-insn Android 13/14/15 Scudo TBI pointer-tag patcher
-│   ├── setup.sh                      # One-command build & ext4 image packer
+│   ├── setup.sh                      # One-command build & read-only EROFS image packer
 │   └── start.sh                      # Launches profile backend + web/server.mjs
 ├── profiles/
 │   └── terra-battle/
@@ -42,7 +42,7 @@ unapk/
 │       ├── reTB/                     # Git submodule → https://codeberg.org/WkmKsk/reTB
 │       ├── prepare_ca.sh             # Generates/exports reTB local CA cert for guest Mono TLS
 │       └── start_backend.sh          # Starts reTB HTTP (:8080) + TLS (:9443)
-└── build/                            # gitignored (alpine.erofs, work.img, extracted APK/Bionic)
+└── build/                            # gitignored (alpine.erofs, work.erofs, extracted APK/Bionic)
 ```
 
 ---
@@ -65,7 +65,7 @@ unapk/
                                 │ WebSocket /tcp/{80,443,9500}
 ┌───────────────────────────────▼─────────────────────────────────────────┐
 │ Host: web/server.mjs (:5299)                                            │
-│  ├── COOP/COEP HTTP static + Range server (work.img, unkernel.wasm)     │
+│  ├── COOP/COEP HTTP static + Range server (work.erofs, unkernel.wasm)   │
 │  ├── Built-in /raw/<port> HTTP→TLS/TCP relay (UnityWebRequest)          │
 │  └── Profile backend: reTB HTTP (:8080) + TLS edge (:9443)              │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -76,12 +76,11 @@ unapk/
 ## Prerequisites
 
 1. **Node.js ≥ 24** (`node -v`)
-2. **Python 3** (for `reTB` backend and `patch_bionic_tbi.py`)
-3. **`e2fsprogs` (`mke2fs`)** — on macOS: `brew install e2fsprogs`; on Linux: `sudo apt install e2fsprogs`
-4. **`unzip` & `openssl`** (standard on macOS / Linux)
-5. **Android ARM64 Bionic Runtime (`system.img`)** — see [Android Bionic Runtime Requirement](#android-bionic-runtime-requirement) below.
-6. **Your own copy of the APK** (e.g., `Terra Battle 5.5.7` ARM64 APK — never committed to git).
-7. **For Terra Battle (`reTB`):** place your `gdresources` asset folder at `profiles/terra-battle/reTB/gdresources` (or symlink it; ignored by git).
+2. **Python 3** (for `reTB` backend, APK staging, and `patch_bionic_tbi.py`)
+3. **`unzip` & `openssl`** (standard on macOS / Linux)
+4. **Android ARM64 Bionic Runtime (`system.img`)** — see [Android Bionic Runtime Requirement](#android-bionic-runtime-requirement) below.
+5. **Your own copy of the APK** (e.g., `Terra Battle 5.5.7` ARM64 APK — never committed to git).
+6. **For Terra Battle (`reTB`):** place your `gdresources` asset folder at `profiles/terra-battle/reTB/gdresources` (or symlink it; ignored by git).
 
 ---
 
@@ -126,7 +125,7 @@ git clone --recursive <repo-url> unapk
 cd unapk
 ```
 
-### 2. Build the guest runtime image (`work.img`)
+### 2. Build the guest runtime image (`work.erofs`)
 ```sh
 ./scripts/setup.sh terra-battle /path/to/TerraBattle_5.5.7.apk
 ```
@@ -134,7 +133,7 @@ Optional flags:
 - `--android-sysimg /path/to/system.img` — explicit Android ARM64 system image
 - `--bionic-dir /path/to/android` — reuse already-extracted `bin/linker64` + `lib64/*.so`
 - `--ca-der /path/to/ca.der` — explicit DER root CA cert for guest Mono TLS
-- `--build-root /Volumes/External/unapk-build` — store large build outputs (`work.img`, `alpine.erofs`) on an external drive
+- `--build-root /Volumes/External/unapk-build` — store large build outputs (`work.erofs`, `alpine.erofs`) on an external drive
 
 *(If you already have a configured `reTB` directory with `gdresources` and certs, export `RETB_DIR=/path/to/reTB` before running `setup.sh` and `start.sh`.)*
 

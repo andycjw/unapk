@@ -5,12 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>unapk — Android ARM64 in Chrome</title>
 <style>
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin: 0; padding: 0; background: #07080c; color: #dde3ee;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     width: 100%; height: 100dvh; overflow: hidden;
     overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   }
   body { display: flex; }
   #stage {
@@ -20,8 +21,29 @@
   #cv {
     height: calc(100dvh - 20px); max-width: calc(100vw - 20px); aspect-ratio: 9 / 16;
     background: #000; border: 1px solid #2b3245; border-radius: 6px;
-    touch-action: none; cursor: pointer; display: block;
+    touch-action: none; cursor: default; display: block; outline: none;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   }
+  @media (hover: hover) {
+    #cv { cursor: pointer; }
+  }
+  #boot-overlay {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    z-index: 20; max-width: min(340px, calc(100vw - 32px));
+    background: rgba(12, 15, 24, 0.88); border: 1px solid #2d3852; border-radius: 10px;
+    padding: 12px 16px; text-align: center; font-size: 12px; line-height: 1.45; color: #cbd5e1;
+    backdrop-filter: blur(6px); pointer-events: none;
+  }
+  #boot-overlay.hidden { display: none; }
+  #boot-overlay.error {
+    border-color: #b91c1c; background: rgba(34, 12, 16, 0.94); color: #fecaca;
+    pointer-events: auto;
+  }
+  #boot-overlay .boot-err-btn {
+    display: none; margin-top: 8px; background: #7f1d1d; border-color: #ef4444; color: #fff;
+  }
+  #boot-overlay.error .boot-err-btn { display: inline-block; }
   body.panel-hidden #stage {
     flex: 1 1 100%; width: 100vw; height: 100dvh; padding: 0;
   }
@@ -53,6 +75,7 @@
   #kb-input {
     background: #0b0d14; color: #fff; border: 1px solid #4d5d82; border-radius: 4px;
     padding: 8px; font-size: 16px; font-family: inherit;
+    -webkit-user-select: text; user-select: text;
   }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   button {
@@ -77,12 +100,17 @@
     flex: 1; overflow: auto; font-size: 11px; line-height: 1.35; margin: 0;
     background: #090b10; padding: 8px; border-radius: 6px; border: 1px solid #1c2231;
     white-space: pre-wrap; word-break: break-word;
+    -webkit-user-select: text; user-select: text;
   }
 </style>
 </head>
 <body>
 <div id="stage">
   <canvas id="cv" width="720" height="1280"></canvas>
+  <div id="boot-overlay">
+    <div id="boot-text">Loading...</div>
+    <button id="boot-show-log" class="boot-err-btn">Show Debug Log</button>
+  </div>
   <div id="fab-bar">
     <button id="fab-mute" title="Toggle Sound">🔊</button>
     <button id="fab-debug" title="Show Debug Panel (D)">Debug</button>
@@ -144,28 +172,17 @@ window.addEventListener("keydown", (ev) => {
   }
 });
 
-const profile = await (await fetch("/profile.json")).json();
-document.title = `${profile.name || profile.id} — unapk`;
-document.getElementById("app-title").textContent = `${profile.name || profile.id} (unapk)`;
-if (profile.width && profile.height) {
-  const cvEl = document.getElementById("cv");
-  cvEl.width = profile.width;
-  cvEl.height = profile.height;
-  cvEl.style.aspectRatio = `${profile.width} / ${profile.height}`;
-}
-
-const frames = Number(params.get("frames") ?? 0); // 0 = continuous interactive
-const cpus = Number(params.get("cpus") || 1);
-const persist = params.get("persist") !== "0";
-const clearCache = params.get("clearcache") === "1";
-const tapl = params.get("tapl") || "";
-
 const logEl = document.getElementById("log");
 const hudEl = document.getElementById("hud");
 const cv = document.getElementById("cv");
 const kbModal = document.getElementById("kb-modal");
 const kbInput = document.getElementById("kb-input");
+const bootOverlay = document.getElementById("boot-overlay");
+const bootText = document.getElementById("boot-text");
 
+const pageT0 = performance.now();
+let bootStageText = "Loading profile...";
+let bootFailed = false;
 const logLines = [];
 function log(s) {
   logLines.push(s);
@@ -174,10 +191,71 @@ function log(s) {
   logEl.scrollTop = logEl.scrollHeight;
   console.log(s);
 }
+function setBootStatus(msg, logIt = false) {
+  if (bootFailed) return;
+  bootStageText = msg;
+  const sec = ((performance.now() - pageT0) / 1000).toFixed(1);
+  bootText.textContent = `${msg} (${sec}s)`;
+  if (logIt) log(`[boot] ${msg}`);
+}
+function hideBootOverlay() {
+  if (!bootFailed) bootOverlay.classList.add("hidden");
+}
+function showBootError(msg) {
+  bootFailed = true;
+  bootStageText = `ERROR: ${msg}`;
+  bootOverlay.classList.remove("hidden");
+  bootOverlay.classList.add("error");
+  bootText.textContent = `Boot failed: ${msg}`;
+  hudEl.textContent = `ERROR: ${msg}`;
+}
+document.getElementById("boot-show-log").onclick = () => {
+  panelManual = true;
+  applyPanelVisibility();
+};
+window.addEventListener("error", (ev) => {
+  const msg = ev.message || String(ev.error || "uncaught error");
+  log(`[error] ${msg}`);
+  if (!bootFailed && bootOverlay && !bootOverlay.classList.contains("hidden")) showBootError(msg);
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  const msg = ev.reason?.message || String(ev.reason || "unhandled rejection");
+  log(`[rejection] ${msg}`);
+  if (!bootFailed && bootOverlay && !bootOverlay.classList.contains("hidden")) showBootError(msg);
+});
+
+setBootStatus("Loading /profile.json...", true);
+let profile;
+try {
+  const resp = await fetch("/profile.json");
+  if (!resp.ok) throw new Error(`/profile.json HTTP ${resp.status}`);
+  profile = await resp.json();
+} catch (err) {
+  log("ERROR: " + (err?.stack || String(err)));
+  showBootError(err?.message || String(err));
+  throw err;
+}
+document.title = `${profile.name || profile.id} — unapk`;
+document.getElementById("app-title").textContent = `${profile.name || profile.id} (unapk)`;
+if (profile.width && profile.height) {
+  cv.width = profile.width;
+  cv.height = profile.height;
+  cv.style.aspectRatio = `${profile.width} / ${profile.height}`;
+}
+
+const frames = Number(params.get("frames") ?? 0); // 0 = continuous interactive
+const cpus = Number(params.get("cpus") || 1);
+const persist = params.get("persist") !== "0";
+const clearCache = params.get("clearcache") === "1";
+const tapl = params.get("tapl") || "";
 
 // ---- WebGL2 context + extensions ----
 const gl = cv.getContext("webgl2", { antialias: true, depth: true, stencil: true, preserveDrawingBuffer: true });
-if (!gl) throw new Error("WebGL2 unavailable");
+if (!gl) {
+  log("ERROR: WebGL2 unavailable");
+  showBootError("WebGL2 unavailable in this browser");
+  throw new Error("WebGL2 unavailable");
+}
 const exts = {};
 for (const n of [
   "EXT_texture_filter_anisotropic", "WEBGL_compressed_texture_astc",
@@ -481,7 +559,10 @@ function glDispatch(n, x, fv, stk, ret, pay) {
     case "glDeleteVertexArrays": case "glDeleteVertexArraysOES": for (const id of ids()) { gl.deleteVertexArray(glObjs.vao.get(id)); glObjs.vao.delete(id); } return;
     case "glFinish": gl.finish(); return;
     case "glFlush": gl.flush(); return;
-    case "eglSwapBuffers": glStats.swaps++; return;
+    case "eglSwapBuffers":
+      glStats.swaps++;
+      if (glStats.swaps === 1) hideBootOverlay();
+      return;
     default:
       if (n.startsWith("glUniform")) {
         const loc = glObjs.loc.get(Number(x[0]));
@@ -523,6 +604,7 @@ function glDispatch(n, x, fv, stk, ret, pay) {
 
 async function handleGlesConn(conn) {
   log("[vsock:5000] GLES connected");
+  setBootStatus("Loading game assets...");
   let buf = new Uint8Array(0);
   const reader = conn.readable.getReader();
   try {
@@ -820,7 +902,10 @@ function canvasCoords(ev) {
     Math.max(0, Math.min(dispH, ((ev.clientY - r.top) / r.height) * dispH)),
   ];
 }
+cv.addEventListener("touchstart", (ev) => { ev.preventDefault(); }, { passive: false });
+cv.addEventListener("contextmenu", (ev) => { ev.preventDefault(); });
 cv.addEventListener("pointerdown", (ev) => {
+  ev.preventDefault();
   cv.setPointerCapture(ev.pointerId);
   dragging = true;
   const [x, y] = canvasCoords(ev);
@@ -867,6 +952,16 @@ setInterval(() => {
   if (dt > 0) fps = (glStats.swaps - lastSwaps) / dt;
   lastSwaps = glStats.swaps;
   lastHudTs = now;
+  if (!bootFailed && glStats.swaps === 0 && !bootOverlay.classList.contains("hidden")) {
+    const sec = ((now - pageT0) / 1000).toFixed(1);
+    bootText.textContent = `${bootStageText} (${sec}s)`;
+  }
+  if (!state.ready) {
+    hudEl.textContent = bootFailed
+      ? bootStageText
+      : `booting: ${bootStageText} (${((now - pageT0) / 1000).toFixed(1)}s)`;
+    return;
+  }
   hudEl.textContent =
     `gstate=${state.gtype}  frame=${state.frame}  fps=${fps.toFixed(1)}  swaps=${glStats.swaps}  draws=${glStats.draws}  objs=${state.objs ?? 0}\n` +
     `progs=${glStats.progsOk}/${glStats.progsFail}  tex=${glStats.texUploads}  glErr=${glStats.exceptions}  tls=${netStats.tls443}  uwr=${netStats.uwr9500} (${(netStats.rxBytes / 1048576).toFixed(1)}MB)\n` +
@@ -912,7 +1007,7 @@ window.__UNAPK = {
 };
 
 try {
-  const disks = [{ kind: "http", url: "/build/work.img", readOnly: true, chunkSize: 1024 * 1024 }];
+  const disks = [{ kind: "http", url: "/build/work.erofs", readOnly: true, chunkSize: 1024 * 1024 }];
   if (persist) {
     disks.push({
       kind: "data",
@@ -924,6 +1019,9 @@ try {
   }
   const defaultMem = isMobileDevice ? Math.min(1024, profile.memoryMiB || 1024) : (profile.memoryMiB || 1536);
   const memoryMiB = Number(params.get("mem") || defaultMem);
+  setBootStatus(`Starting kernel (${memoryMiB} MiB RAM, ${cpus} CPU)...`, true);
+  let lastDlPct = -1;
+  let lastDlLogTs = 0;
   const t0 = performance.now();
   const vm = await createKernel({
     kernel: "/unkernel/unkernel.wasm",
@@ -933,6 +1031,37 @@ try {
     memoryMiB,
     disks,
     log: (m) => log(`[vm] ${m}`),
+    onDiskError: (index, err) => {
+      const msg = `disk #${index} error: ${err?.message || err}`;
+      log(`[vm] ${msg}`);
+    },
+    onProgress: (p) => {
+      if (p.stage === "worker") {
+        setBootStatus(`Starting worker (JSPI=${p.jspi})...`, true);
+      } else if (p.stage === "download") {
+        const mb = (p.loaded / 1048576).toFixed(1);
+        const tot = p.total ? ` / ${(p.total / 1048576).toFixed(1)} MB` : "";
+        const pct = p.total ? Math.round((p.loaded / p.total) * 100) : -1;
+        const msg = `Downloading ${p.what}: ${mb}${tot}${pct >= 0 ? ` (${pct}%)` : ""}`;
+        const now = performance.now();
+        const shouldLog = p.done || (pct >= 0 && pct - lastDlPct >= 20) || (now - lastDlLogTs > 2500);
+        if (shouldLog) {
+          if (pct >= 0) lastDlPct = pct;
+          lastDlLogTs = now;
+        }
+        setBootStatus(msg, shouldLog);
+      } else if (p.stage === "compile") {
+        setBootStatus("Compiling WebAssembly kernel...", true);
+      } else if (p.stage === "compiled") {
+        setBootStatus(`Kernel compiled (${p.ms?.toFixed?.(0) ?? p.ms}ms)...`, true);
+      } else if (p.stage === "memory") {
+        setBootStatus(`Allocating ${memoryMiB} MiB VM memory...`, true);
+      } else if (p.stage === "instantiate") {
+        setBootStatus("Instantiating kernel...", true);
+      } else if (p.stage === "start") {
+        setBootStatus("Booting Linux & mounting disk...", true);
+      }
+    },
   });
   state.bootMs = +(performance.now() - t0).toFixed(1);
   state.ready = true;
@@ -942,7 +1071,8 @@ try {
     const ok = await vm.sync();
     log(`[sync] ${ok ? "flushed to IndexedDB" : "timeout"}`);
   };
-  log(`[boot] ready in ${state.bootMs}ms cpus=${vm.stats().cpus} persist=${persist} profile=${profile.id}`);
+  log(`[boot] ready in ${state.bootMs}ms cpus=${vm.stats().cpus} mem=${memoryMiB}MiB persist=${persist} profile=${profile.id}`);
+  setBootStatus(`Mounting app image & launching ${profile.name || profile.id}...`);
 
   vm.vsock.listen(5000, (c) => { handleGlesConn(c); });
   vm.vsock.listen(5001, (c) => { handleNetConn(c); });
@@ -983,7 +1113,7 @@ try {
   const guestCmd = [
     "set -e",
     "mkdir -p /mnt/work /.config/mono/certs/CA /.config/mono/certs/Root /root/.config/mono/certs/CA /root/.config/mono/certs/Root",
-    "mount -t ext4 -o ro /dev/wdb /mnt/work",
+    "mount -t erofs -o ro /dev/wdb /mnt/work",
     mountData,
     ...caCopy,
     `${envParts} /mnt/work/android/bin/linker64 /mnt/work/android/bin/unity_host`,
@@ -1022,11 +1152,16 @@ try {
   pump(proc.stdout, "out");
   pump(proc.stderr, "err");
   const ex = await proc.ended;
-  log(`[unity_host] exited code=${ex?.code ?? proc.exitCode} reason=${ex?.reason ?? "ok"}`);
-  window.__RESULT = { ok: (ex?.code ?? proc.exitCode) === 0, exitCode: ex?.code ?? proc.exitCode, state, pixels: window.__UNAPK.pixels() };
+  const exitCode = ex?.code ?? proc.exitCode;
+  log(`[unity_host] exited code=${exitCode} reason=${ex?.reason ?? "ok"}`);
+  if (exitCode !== 0 && glStats.swaps === 0) {
+    showBootError(`Guest exited with code ${exitCode} (see Debug Log)`);
+  }
+  window.__RESULT = { ok: exitCode === 0, exitCode, state, pixels: window.__UNAPK.pixels() };
   window.__DONE = true;
 } catch (err) {
   log("ERROR: " + (err?.stack || String(err)));
+  showBootError(err?.message || String(err));
   window.__RESULT = { ok: false, error: err?.stack || String(err) };
   window.__DONE = true;
 }

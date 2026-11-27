@@ -32,17 +32,6 @@ if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
   exit 1
 fi
 
-if ! command -v mke2fs >/dev/null 2>&1; then
-  if [ -x /opt/homebrew/bin/mke2fs ]; then
-    export PATH="/opt/homebrew/bin:$PATH"
-  elif [ -x /usr/local/opt/e2fsprogs/sbin/mke2fs ]; then
-    export PATH="/usr/local/opt/e2fsprogs/sbin:$PATH"
-  else
-    echo "ERROR: mke2fs not found. On macOS: brew install e2fsprogs" >&2
-    exit 1
-  fi
-fi
-
 BUILD_DIR="$BUILD_ROOT/$PROFILE"
 WORK_DIR="$BUILD_DIR/work"
 mkdir -p "$BUILD_ROOT" "$WORK_DIR/android/bin" "$WORK_DIR/android/lib64" "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets"
@@ -171,7 +160,6 @@ else
 fi
 
 echo "=== [4/6] Extracting APK ($APK_PATH) ==="
-cp "$APK_PATH" "$WORK_DIR/app/app.apk"
 TMP_APK="$BUILD_DIR/_apk_extract"
 rm -rf "$TMP_APK"
 mkdir -p "$TMP_APK"
@@ -179,7 +167,26 @@ unzip -q -o "$APK_PATH" "lib/arm64-v8a/*" "assets/*" -d "$TMP_APK"
 cp "$TMP_APK/lib/arm64-v8a/"*.so "$WORK_DIR/app/lib/"
 rm -rf "$WORK_DIR/app/apk_assets/assets"
 cp -R "$TMP_APK/assets" "$WORK_DIR/app/apk_assets/assets"
+# Avoid duplicating large Unity data files that libunity.so reads directly from app.apk
+rm -f "$WORK_DIR/app/apk_assets/assets/bin/Data/data.unity3d" \
+      "$WORK_DIR/app/apk_assets/assets/bin/Data/resources.resource" \
+      "$WORK_DIR/app/apk_assets/assets/bin/Data/Managed/Metadata/global-metadata.dat" \
+      "$WORK_DIR/app/apk_assets/assets/bin/Data/Managed"/SymbolMap-*
 rm -rf "$TMP_APK"
+# Strip already-extracted native libs and unused DEX from staged app.apk to shrink image
+python3 -c '
+import sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+    for item in zin.infolist():
+        if item.filename.startswith("lib/") or item.filename.startswith("classes") and item.filename.endswith(".dex"):
+            continue
+        data = zin.read(item.filename)
+        zi = zipfile.ZipInfo(item.filename, item.date_time)
+        zi.compress_type = item.compress_type
+        zi.external_attr = item.external_attr
+        zout.writestr(zi, data)
+' "$APK_PATH" "$WORK_DIR/app/app.apk"
 
 echo "=== [5/6] Compiling guest Bionic shims inside unkernel ==="
 APK_CACHE_ARG=""
@@ -210,11 +217,12 @@ DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/r
   ls -lh /mnt/work/android/bin/unity_host /mnt/work/android/lib64/lib*.so
 "
 
-echo "=== [6/6] Packing work.img (320M ext4) ==="
-STAGE="$BUILD_DIR/_stage"
+echo "=== [6/6] Packing read-only work.erofs ==="
+STAGE="$WORK_DIR/_stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$WORK_DIR/android" "$WORK_DIR/app" "$STAGE/"
+rm -f "$STAGE/android/lib64/libc.so.orig"
 
 if [ -n "$CA_DER" ] && [ -f "$CA_DER" ]; then
   cp "$CA_DER" "$STAGE/ca.der"
@@ -223,10 +231,15 @@ elif [ -x "$PROFILE_DIR/prepare_ca.sh" ]; then
 fi
 
 find "$STAGE" -name '._*' -delete
-mke2fs -F -t ext4 -b 4096 -O ^metadata_csum -d "$STAGE" "$BUILD_DIR/work.img.new" 320M
-mv "$BUILD_DIR/work.img.new" "$BUILD_DIR/work.img"
+DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET=1 node "$ROOT/scripts/run_guest.mjs" '
+  set -e
+  apk add --no-cache -X https://dl-cdn.alpinelinux.org/alpine/v3.24/community erofs-utils >/dev/null
+  mkfs.erofs -T0 /mnt/work/work.erofs.new /mnt/work/_stage
+  ls -lh /mnt/work/work.erofs.new
+'
+mv "$WORK_DIR/work.erofs.new" "$BUILD_DIR/work.erofs"
 rm -rf "$STAGE"
 
 echo ""
-echo "Setup complete! Image ready: $BUILD_DIR/work.img"
+echo "Setup complete! Image ready: $BUILD_DIR/work.erofs"
 echo "Start with: ./scripts/start.sh $PROFILE"

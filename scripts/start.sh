@@ -11,8 +11,8 @@ if [ ! -f "$PROFILE_DIR/profile.json" ]; then
   exit 1
 fi
 
-if [ ! -f "$BUILD_ROOT/$PROFILE/work.img" ]; then
-  echo "ERROR: $BUILD_ROOT/$PROFILE/work.img not found. Run ./scripts/setup.sh $PROFILE <path/to/app.apk> first." >&2
+if [ ! -f "$BUILD_ROOT/$PROFILE/work.erofs" ]; then
+  echo "ERROR: $BUILD_ROOT/$PROFILE/work.erofs not found. Run ./scripts/setup.sh $PROFILE <path/to/app.apk> first." >&2
   exit 1
 fi
 

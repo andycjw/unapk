@@ -246,6 +246,7 @@ if (profile.width && profile.height) {
 const frames = Number(params.get("frames") ?? 0); // 0 = continuous interactive
 const defaultCpus = Math.min(4, Math.max(2, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
 const cpus = Number(params.get("cpus") || defaultCpus);
+const targetFps = params.has("fps") ? Number(params.get("fps")) : 60;
 const persist = params.get("persist") !== "0";
 const clearCache = params.get("clearcache") === "1";
 const tapl = params.get("tapl") || "";
@@ -1175,6 +1176,7 @@ try {
     `UNAPK_VER_CODE=${verCode}`,
     `UNAPK_W=${dispW}`,
     `UNAPK_H=${dispH}`,
+    `UNAPK_FPS=${Number.isFinite(targetFps) ? targetFps : 60}`,
     profile.tbProbe ? "UNAPK_TB_PROBE=1" : "",
     enableUiDiag ? "UNAPK_UIDIAG=1" : "",
     `NFRAMES=${frames}`,

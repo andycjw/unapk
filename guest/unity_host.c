@@ -96,6 +96,8 @@ static const char *g_ver = "1.0.0";
 static int g_ver_code = 1;
 static int g_disp_w = 720;
 static int g_disp_h = 1280;
+static void *g_il2cpp_handle = NULL;
+static int g_target_fps = 60;
 static int g_tb_probe = 0;
 static char g_data_dir[256];
 static char g_files_dir[256];
@@ -1715,6 +1717,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             snprintf(path, sizeof(path), "/mnt/work/app/lib/lib%s.so", lname);
             unlock();
             void *lh = dlopen(path, RTLD_NOW | 0x100);
+            if (lh && strstr(path, "libil2cpp.so")) g_il2cpp_handle = lh;
             lock();
             dprintf(2, "[UnityPlayer.loadLibrary] %s (%s) -> %p\n", lname, path, lh);
             res.z = lh ? 1 : 0;
@@ -1749,6 +1752,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             snprintf(path, sizeof(path), "%s", (p && p->utf8) ? p->utf8 : "");
             unlock();
             void *lh = dlopen(path, RTLD_NOW | 0x100);
+            if (lh && strstr(path, "libil2cpp.so")) g_il2cpp_handle = lh;
             lock();
             dprintf(2, "[System.load] %s -> %p\n", path, lh);
             return res;
@@ -1760,6 +1764,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             snprintf(path, sizeof(path), "/mnt/work/app/lib/lib%s.so", lname);
             unlock();
             void *lh = dlopen(path, RTLD_NOW | 0x100);
+            if (lh && strstr(path, "libil2cpp.so")) g_il2cpp_handle = lh;
             lock();
             dprintf(2, "[System.loadLibrary] %s -> %p\n", lname, path);
             return res;
@@ -1931,6 +1936,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         if (strcmp(name, "getDisplayId") == 0) { res.i = 0; return res; }
         if (strcmp(name, "getWidth") == 0) { res.i = g_disp_w; return res; }
         if (strcmp(name, "getHeight") == 0) { res.i = g_disp_h; return res; }
+        if (strcmp(name, "getRefreshRate") == 0) { res.f = (g_target_fps > 0) ? (float)g_target_fps : 60.0f; return res; }
     }
     if (strcmp(cls, "android/media/AudioManager") == 0) {
         if (strcmp(name, "getProperty") == 0 && nargs >= 1) {
@@ -2802,8 +2808,15 @@ static void *looper_thread_fn(void *arg) {
         pthread_mutex_unlock(loop_mtx);
 
         if (item.kind == LOOP_VSYNC) {
-            usleep(16000);
-            while (g_paused) usleep(50000);
+            static double next_vsync_ms = 0.0;
+            double period = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps) : 16.666;
+            double now = now_ms();
+            if (next_vsync_ms <= 0.0 || now - next_vsync_ms > 100.0) next_vsync_ms = now + period;
+            else next_vsync_ms += period;
+            if (next_vsync_ms > now) {
+                usleep((unsigned int)((next_vsync_ms - now) * 1000.0));
+            }
+            while (g_paused) { usleep(50000); next_vsync_ms = 0.0; }
         }
         lock();
         void *proxy = NULL;
@@ -3146,6 +3159,16 @@ int main(int argc, char **argv, char **envp) {
         fn_nativeFocusChanged(&g_jni_env, g_unity_player, 1);
     }
 
+    const char *fps_env = getenv("UNAPK_FPS");
+    if (fps_env && *fps_env) g_target_fps = (int)strtol(fps_env, NULL, 10);
+    if (g_target_fps < 0 || g_target_fps > 120) g_target_fps = 60;
+    int (*fn_get_tfr)(void) = NULL;
+    void (*fn_set_tfr)(int) = NULL;
+    int (*fn_get_vs)(void) = NULL;
+    void (*fn_set_vs)(int) = NULL;
+    int fps_icalls_resolved = 0;
+    int fps_override_logged = 0;
+
     uint64_t il_logged = 0;
     uint64_t last_draws = 0, last_swaps = 0;
     uint32_t last_gtype = 0xffffffffu;
@@ -3229,6 +3252,30 @@ int main(int argc, char **argv, char **envp) {
         }
 
         int r = fn_nativeRender ? fn_nativeRender(&g_jni_env, g_unity_player) : -1;
+        if (g_target_fps > 0 && g_il2cpp_handle && (!fps_icalls_resolved || (i % 30 == 0))) {
+            if (!fps_icalls_resolved) {
+                void *(*resolve_icall)(const char *) = (void *(*)(const char *))dlsym(g_il2cpp_handle, "il2cpp_resolve_icall");
+                if (resolve_icall) {
+                    fn_get_tfr = (int (*)(void))resolve_icall("UnityEngine.Application::get_targetFrameRate");
+                    fn_set_tfr = (void (*)(int))resolve_icall("UnityEngine.Application::set_targetFrameRate");
+                    fn_get_vs  = (int (*)(void))resolve_icall("UnityEngine.QualitySettings::get_vSyncCount");
+                    fn_set_vs  = (void (*)(int))resolve_icall("UnityEngine.QualitySettings::set_vSyncCount");
+                }
+                if (fn_set_tfr || fn_set_vs) fps_icalls_resolved = 1;
+            }
+            if (fps_icalls_resolved) {
+                int cur_tfr = fn_get_tfr ? fn_get_tfr() : -999;
+                int cur_vs  = fn_get_vs  ? fn_get_vs()  : -999;
+                if ((fn_set_tfr && cur_tfr != g_target_fps) || (fn_set_vs && cur_vs != 0)) {
+                    if (!fps_override_logged) {
+                        dprintf(1, "[fps] override targetFrameRate %d->%d vSyncCount %d->0\n", cur_tfr, g_target_fps, cur_vs);
+                        fps_override_logged = 1;
+                    }
+                    if (fn_set_vs) fn_set_vs(0);
+                    if (fn_set_tfr) fn_set_tfr(g_target_fps);
+                }
+            }
+        }
         LibBases lb = {0, il_logged};
         if (!il_logged) dl_iterate_phdr(phdr_cb, &lb);
         if (lb.ib && !il_logged) {
@@ -3256,7 +3303,9 @@ int main(int argc, char **argv, char **envp) {
         }
         if (nframes <= 0 && swaps > 10) {
             double fms = now_ms() - ft0;
-            if (fms < 15.0) usleep((unsigned int)((15.0 - fms) * 1000.0));
+            double budget = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps - 0.5) : 15.0;
+            if (budget < 7.0) budget = 7.0;
+            if (fms < budget) usleep((unsigned int)((budget - fms) * 1000.0));
         } else if (nframes > 0) {
             usleep(1000);
         }

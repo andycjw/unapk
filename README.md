@@ -30,6 +30,7 @@ unapk/
 │   └── liblog.c                      # __android_log_* → stderr
 ├── web/
 │   ├── index.html                    # Chrome player (WebGL2 + Web Audio + touch/keyboard + IndexedDB)
+│   ├── sw.js                         # Service Worker persistent Cache API for wasm/erofs Range chunks
 │   └── server.mjs                    # Single COOP/COEP HTTP + WS-to-TCP + built-in /raw UWR relay
 ├── scripts/
 │   ├── run_guest.mjs                 # Node unkernel runner (Bionic extract + Alpine gcc compile)

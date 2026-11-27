@@ -160,6 +160,7 @@ function resolveStatic(urlPath) {
   if (urlPath === "/" || urlPath === "/index.html" || urlPath === "/play.html") {
     return path.join(__dirname, "index.html");
   }
+  if (urlPath === "/sw.js") return path.join(__dirname, "sw.js");
   if (urlPath === "/profile.json") return PROFILE_JSON;
   if (urlPath.startsWith("/unkernel/")) {
     const rel = path.normalize(urlPath.slice("/unkernel/".length)).replace(/^(\.\.[/\\])+/, "");
@@ -178,16 +179,24 @@ function resolveStatic(urlPath) {
   return null;
 }
 
+function fileVer(p) {
+  try {
+    const st = fs.statSync(p);
+    return `${st.size}-${Math.floor(st.mtimeMs)}`;
+  } catch {
+    return "0";
+  }
+}
+
 const srv = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
   if (urlPath === "/profile.json") {
-    const workPath = path.join(BUILD_DIR, "work.erofs");
-    let workVer = "0";
-    try {
-      const wst = fs.statSync(workPath);
-      workVer = `${wst.size}-${Math.floor(wst.mtimeMs)}`;
-    } catch {}
-    const body = JSON.stringify({ ...profile, workVer });
+    const body = JSON.stringify({
+      ...profile,
+      workVer: fileVer(path.join(BUILD_DIR, "work.erofs")),
+      alpineVer: fileVer(path.join(BUILD_ROOT, "alpine.erofs")),
+      wasmVer: fileVer(path.join(UNKERNEL_DIST, "unkernel.wasm")),
+    });
     res.writeHead(200, { ...ISOLATE_HEADERS, "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(body)) });
     return res.end(body);
   }
@@ -213,10 +222,11 @@ const srv = http.createServer((req, res) => {
   const etag = `"${st.size}-${Math.floor(st.mtimeMs)}${wantsGzip ? "-gz" : ""}"`;
   const baseHeaders = {
     ...ISOLATE_HEADERS,
-    "Cache-Control": cacheable ? "public, max-age=3600" : "no-store",
+    "Cache-Control": cacheable ? "public, max-age=604800" : "no-store",
     "Content-Type": ct,
     "Accept-Ranges": "bytes",
     "ETag": etag,
+    ...(urlPath === "/sw.js" ? { "Service-Worker-Allowed": "/" } : {}),
     ...(compressible ? { "Vary": "Accept-Encoding" } : {}),
   };
   if (cacheable && req.headers["if-none-match"] === etag && !range) {

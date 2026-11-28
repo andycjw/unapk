@@ -11,6 +11,7 @@
   "saveSizeMiB": 256,
   "hasCaCert": true,
   "tbProbe": true,
+  "guestEnv": "GC_ENABLE_INCREMENTAL=1 GC_PAUSE_TIME_TARGET=10 GC_INITIAL_HEAP_SIZE=134217728 GC_FREE_SPACE_DIVISOR=10",
   "portMap": {
     "443": 9443,
     "80": 8080

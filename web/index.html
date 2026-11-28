@@ -259,6 +259,7 @@ const defaultCpus = isMobileDevice ? 2 : Math.min(4, Math.max(2, Math.floor((nav
 const cpus = Number(params.get("cpus") || defaultCpus);
 const targetFps = params.has("fps") ? Number(params.get("fps")) : 60;
 const audioRate = params.get("arate") || "";
+const extraEnv = (params.get("env") || "").split(/\s+/).filter((e) => /^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.\-\/:]+$/.test(e)).join(" ");
 const persist = params.get("persist") !== "0";
 const clearCache = params.get("clearcache") === "1";
 const tapl = params.get("tapl") || "";
@@ -1266,6 +1267,8 @@ try {
     `UNAPK_H=${dispH}`,
     `UNAPK_FPS=${Number.isFinite(targetFps) ? targetFps : 60}`,
     audioRate ? `UNAPK_ARATE=${audioRate}` : "",
+    profile.guestEnv || "",
+    extraEnv || "",
     profile.tbProbe ? "UNAPK_TB_PROBE=1" : "",
     enableUiDiag ? "UNAPK_UIDIAG=1" : "",
     `NFRAMES=${frames}`,

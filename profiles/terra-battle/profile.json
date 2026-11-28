@@ -16,5 +16,12 @@
     "443": 9443,
     "80": 8080
   },
+  "hosts": {
+    "www.terra-battle.com": 80,
+    "terra-battle.com": 80,
+    "gdappserver.appspot.com": 80,
+    "storage.googleapis.com": 80,
+    "gdapp.local": 80
+  },
   "tlsTargets": [9443]
 }

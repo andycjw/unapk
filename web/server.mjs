@@ -37,6 +37,8 @@ if (process.env.UNAPK_PORTMAP) {
     }
   }
 }
+const HOST_REDIRECT = {}; // profile "hosts": hostname -> guest port (/etc/hosts-style)
+for (const [h, gp] of Object.entries(profile.hosts || {})) HOST_REDIRECT[h.toLowerCase()] = Number(gp);
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const gzCache = new Map();
 
@@ -188,8 +190,86 @@ function fileVer(p) {
   }
 }
 
+// ---- /wv?u=<url> — UniWebView iframe proxy ----
+// Fetches the page server-side so the guest webview iframe isn't subject to
+// X-Frame-Options/CORS. HTML gets <base> + a click interceptor injected so
+// link navigation (and uniwebview:// scheme messages) reach the parent frame.
+async function handleWvProxy(req, res) {
+  const WVHDR = {
+    "Cross-Origin-Embedder-Policy": "credentialless",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cache-Control": "no-store",
+  };
+  const send = (status, ct, body, extra) => {
+    res.writeHead(status, { ...WVHDR, "Content-Type": ct, ...(extra || {}) });
+    res.end(body);
+  };
+  try {
+    const u = new URL(req.url || "", "http://x").searchParams.get("u") || "";
+    const inject = (base) =>
+      `<base href="${String(base).replace(/"/g, "&quot;")}">` +
+      `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
+      `<script>document.addEventListener("click",function(e){` +
+      `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
+      `var h=a.getAttribute("href")||"";` +
+      `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");}` +
+      `else if(a.href){e.preventDefault();parent.postMessage({unapkWv:"nav",url:a.href},"*");}` +
+      `},true);</scr` + `ipt>`;
+    if (u.startsWith("file:///android_asset/")) {
+      const rel = decodeURIComponent(u.slice("file:///android_asset/".length));
+      const root = path.join(BUILD_DIR, "work", "app", "apk_assets", "assets");
+      const full = path.normalize(path.join(root, rel));
+      if (!full.startsWith(root) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+        return send(404, "text/plain", "not found");
+      }
+      const ext = path.extname(full);
+      let body = fs.readFileSync(full);
+      const ct = MIME[ext] || "application/octet-stream";
+      if (/\btext\/html\b/i.test(ct)) {
+        const html = body.toString("utf8");
+        const inj = inject(u.slice(0, u.lastIndexOf("/") + 1));
+        body = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m0) => m0 + inj) : inj + html;
+      }
+      return send(200, ct, body);
+    }
+    if (!/^https?:/i.test(u)) return send(400, "text/plain", "bad url");
+    const uu = new URL(u);
+    const gp = HOST_REDIRECT[uu.hostname.toLowerCase()];
+    if (gp) {
+      // /etc/hosts-style redirect: local backend serves every route in
+      // cleartext (its TLS listener is just a terminating proxy).
+      uu.hostname = "127.0.0.1";
+      uu.port = String(PORTMAP[gp] || gp);
+      uu.protocol = "http:";
+    }
+    const resp = await fetch(uu, {
+      redirect: "follow",
+      headers: {
+        "user-agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "accept": req.headers["accept"] || "*/*",
+      },
+    });
+    const ct = resp.headers.get("content-type") || "application/octet-stream";
+    if (/\btext\/html\b/i.test(ct)) {
+      let html = await resp.text();
+      const inj = inject(resp.url || u);
+      html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m0) => m0 + inj) : inj + html;
+      return send(resp.status, ct, html);
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    return send(resp.status, ct, buf, { "Content-Length": String(buf.length) });
+  } catch (e) {
+    return send(502, "text/plain", "wv proxy: " + String(e));
+  }
+}
+
 const srv = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  if (urlPath === "/wv") {
+    handleWvProxy(req, res);
+    return;
+  }
   if (urlPath === "/profile.json") {
     const body = JSON.stringify({
       ...profile,

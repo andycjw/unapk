@@ -68,6 +68,15 @@
     background: rgba(0,0,0,0.72); z-index: 40;
   }
   #kb-modal.open, #alert-modal.open { display: flex; }
+  .wv-wrap {
+    position: absolute; display: none; z-index: 20; background: #fff; overflow: hidden;
+  }
+  .wv-frame { width: 100%; height: 100%; border: none; background: #fff; }
+  .wv-spin {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.82); color: #222; font-size: 13px; z-index: 1;
+    pointer-events: none;
+  }
   #kb-box, #alert-box {
     background: #171b26; border: 1px solid #3c4866; border-radius: 8px;
     padding: 14px; width: min(320px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px;
@@ -945,6 +954,147 @@ function sendInput(kind, x = 0, y = 0, text = "") {
   inputTxChain = inputTxChain.then(() => inputWriter.write(pkt)).catch(() => {});
 }
 
+// ---- UniWebView overlay: DOM iframe positioned over the canvas ----
+const wvViews = new Map();
+const stageEl = document.getElementById("stage");
+
+function wvPayload(id, code, data) {
+  return JSON.stringify({ identifier: id, resultCode: code, data: String(data) });
+}
+function wvPlace(v) {
+  const sx = cv.clientWidth / dispW, sy = cv.clientHeight / dispH;
+  v.wrap.style.left = (cv.offsetLeft + v.x * sx) + "px";
+  v.wrap.style.top = (cv.offsetTop + v.y * sy) + "px";
+  v.wrap.style.width = (v.w * sx) + "px";
+  v.wrap.style.height = (v.h * sy) + "px";
+}
+function wvMake(name) {
+  let v = wvViews.get(name);
+  if (v) return v;
+  const wrap = document.createElement("div");
+  wrap.className = "wv-wrap";
+  const fr = document.createElement("iframe");
+  fr.className = "wv-frame";
+  fr.setAttribute("allow", "autoplay; fullscreen; clipboard-write");
+  const sp = document.createElement("div");
+  sp.className = "wv-spin";
+  sp.textContent = "Loading…";
+  wrap.append(fr, sp);
+  wrap.style.display = "block"; /* Android attaches the view visible on init */
+  stageEl.appendChild(wrap);
+  v = { name, wrap, fr, sp, x: 0, y: 0, w: dispW, h: dispH, url: "" };
+  fr.addEventListener("load", () => {
+    v.sp.style.display = "none";
+    sendInput(10, 0, 0, `${name}@PageFinished@${wvPayload("", "0", v.url)}`);
+  });
+  fr.addEventListener("error", () => {
+    v.sp.style.display = "none";
+    sendInput(10, 0, 0, `${name}@PageErrorReceived@${wvPayload("", "-1", "load error")}`);
+  });
+  wvViews.set(name, v);
+  return v;
+}
+function wvProxy(u) {
+  if (/^(https?:|file:\/\/\/android_asset\/)/i.test(u)) return "/wv?u=" + encodeURIComponent(u);
+  return u;
+}
+// Same shim the /wv proxy injects, for srcdoc pages (html op / guest file://
+// loads): hide scrollbars, intercept link clicks, proxy absolute http(s) refs.
+const WV_DOC_INJECT =
+  `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
+  `<script>document.addEventListener("click",function(e){` +
+  `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
+  `var h=a.getAttribute("href")||"";` +
+  `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");}` +
+  `else if(a.href){e.preventDefault();parent.postMessage({unapkWv:"nav",url:a.href},"*");}` +
+  `},true);<\/scr` + `ipt>`;
+function wvDocPrep(html, base) {
+  let doc = String(html || "");
+  doc = doc.replace(/\b(src|href)=(['"])(https?:\/\/[^'"]+)\2/gi,
+    (m0, attr, q, u) => `${attr}=${q}${wvProxy(u)}${q}`);
+  doc = doc.replace(/url\(\s*(['"]?)(https?:\/\/[^)'"\s]+)\1\s*\)/gi,
+    (m0, q, u) => `url(${q}${wvProxy(u)}${q})`);
+  const baseTag = base && /^https?:/i.test(base)
+    ? `<base href="${String(base).replace(/"/g, "&quot;")}">` : "";
+  return /<head[^>]*>/i.test(doc)
+    ? doc.replace(/<head[^>]*>/i, (m0) => m0 + baseTag + WV_DOC_INJECT)
+    : baseTag + WV_DOC_INJECT + doc;
+}
+// Link navigation inside the proxied iframe comes back as postMessage from the
+// script injected by /wv (keeps uniwebview:// scheme messages + in-frame nav).
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (!d || d.unapkWv === undefined) return;
+  for (const v of wvViews.values()) {
+    if (v.fr.contentWindow !== e.source) continue;
+    if (d.unapkWv === "scheme") {
+      sendInput(10, 0, 0, `${v.name}@MessageReceived@${d.url}`);
+    } else if (d.unapkWv === "nav") {
+      sendInput(10, 0, 0, `${v.name}@PageStarted@${d.url}`);
+      v.url = d.url;
+      v.fr.src = wvProxy(d.url);
+    }
+    break;
+  }
+});
+function wvOp(m) {
+  const v = wvViews.get(m.name);
+  switch (m.op) {
+    case "init": {
+      const nv = wvMake(m.name);
+      nv.x = m.x | 0; nv.y = m.y | 0; nv.w = m.w | 0; nv.h = m.h | 0;
+      wvPlace(nv);
+      break;
+    }
+    case "frame": {
+      if (!v) break;
+      v.x = m.x | 0; v.y = m.y | 0; v.w = m.w | 0; v.h = m.h | 0;
+      wvPlace(v);
+      break;
+    }
+    case "load": {
+      const nv = v || wvMake(m.name);
+      nv.url = m.url || "";
+      sendInput(10, 0, 0, `${nv.name}@PageStarted@${nv.url}`);
+      nv.sp.style.display = "flex";
+      nv.fr.src = wvProxy(nv.url);
+      break;
+    }
+    case "html": {
+      const nv = v || wvMake(m.name);
+      nv.url = m.base || nv.url;
+      sendInput(10, 0, 0, `${nv.name}@PageStarted@${nv.url}`);
+      nv.sp.style.display = "flex";
+      nv.fr.srcdoc = wvDocPrep(m.html, m.base);
+      break;
+    }
+    case "show": if (v) v.wrap.style.display = "block"; break;
+    case "hide": if (v) v.wrap.style.display = "none"; break;
+    case "destroy":
+      if (!v) break;
+      v.fr.src = "about:blank";
+      v.wrap.remove();
+      wvViews.delete(m.name);
+      break;
+    case "reload": if (v) { try { v.fr.contentWindow.location.reload(); } catch {} } break;
+    case "stop": if (v) { try { v.fr.contentWindow.stop(); } catch {} } break;
+    case "goback": if (v) { try { v.fr.contentWindow.history.back(); } catch {} } break;
+    case "gofwd": if (v) { try { v.fr.contentWindow.history.forward(); } catch {} } break;
+    case "eval": case "addjs": {
+      if (!v) break;
+      let out = "", code = "0";
+      try { out = String(v.fr.contentWindow.eval(m.js || "") ?? ""); }
+      catch (e) { code = "-1"; out = String(e); }
+      const meth = m.op === "eval" ? "EvalJavaScriptFinished" : "AddJavaScriptFinished";
+      sendInput(10, 0, 0, `${v.name}@${meth}@${wvPayload(m.id || "", code, out)}`);
+      break;
+    }
+    case "alpha": if (v) v.fr.style.opacity = String(m.a ?? 1); break;
+    case "scroll": if (v) { try { v.fr.contentWindow.scrollTo(m.x | 0, m.y | 0); } catch {} } break;
+  }
+}
+window.addEventListener("resize", () => { for (const v of wvViews.values()) wvPlace(v); });
+
 async function handleInputConn(conn) {
   log("[vsock:5002] input/control connected");
   inputWriter = conn.writable.getWriter();
@@ -1004,6 +1154,8 @@ async function handleInputConn(conn) {
             } else {
               kbModal.classList.remove("open");
             }
+          } else if (msg.t === "wv") {
+            wvOp(msg);
           }
         } catch {}
       }

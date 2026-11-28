@@ -531,6 +531,7 @@ static void (*fn_nativeSoftInputClosed)(void *, void *) = NULL;
 static void (*fn_nativeSoftInputCanceled)(void *, void *) = NULL;
 static void (*fn_nativeSoftInputLostFocus)(void *, void *) = NULL;
 static void (*fn_nativeUnitySendMessage)(void *, void *, void *, void *, void *) = NULL;
+static void *g_jni_env; /* full definition below (jni_slots) */
 
 static void json_escape_str(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0) return;
@@ -563,10 +564,10 @@ struct sockaddr_vm_tb {
 };
 
 typedef struct {
-    uint8_t kind; /* 0=DOWN, 1=UP, 2=MOVE, 3=TEXT_COMMIT, 4=TEXT_CANCEL, 5=KEY_BACK, 6=DUMP */
+    uint8_t kind; /* 0=DOWN, 1=UP, 2=MOVE, 3=TEXT_COMMIT, 4=TEXT_CANCEL, 5=KEY_BACK, 6=DUMP, 10=WV_EVENT */
     float x;
     float y;
-    char text[256];
+    char text[1024];
 } LiveInputEvt;
 
 #define LIVE_IN_CAP 256
@@ -579,13 +580,16 @@ static uint64_t g_in_tx_mtx[8];
 static void input_send_json(const char *fmt, ...) {
     int fd = g_in_fd;
     if (fd < 0) return;
-    char buf[1024];
-    va_list ap;
+    va_list ap, ap2;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (n <= 0) return;
-    if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
+    if (n <= 0) { va_end(ap2); return; }
+    char *buf = malloc((size_t)n + 2);
+    if (!buf) { va_end(ap2); return; }
+    vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
     buf[n++] = '\n';
     pthread_mutex_lock(g_in_tx_mtx);
     size_t off = 0;
@@ -595,6 +599,93 @@ static void input_send_json(const char *fmt, ...) {
         off += (size_t)w;
     }
     pthread_mutex_unlock(g_in_tx_mtx);
+    free(buf);
+}
+
+/* ---- UniWebView (com.onevcat.uniwebview) backed by a DOM iframe ---- */
+#define WV_MAX 8
+typedef struct {
+    int used;
+    char name[128];
+    char url[1024];
+    char ua[256];
+    int x, y, w, h;
+    float alpha;
+    int shown;
+} WvState;
+static WvState g_wv[WV_MAX];
+static char g_wv_cookie[1024];
+
+static const char *wv_str_arg(void *ref) {
+    JObj *o = get_obj(ref);
+    return (o && o->kind == OBJ_STR && o->utf8) ? o->utf8 : "";
+}
+
+static WvState *wv_find(const char *name) {
+    for (int i = 0; i < WV_MAX; i++)
+        if (g_wv[i].used && strcmp(g_wv[i].name, name) == 0) return &g_wv[i];
+    return NULL;
+}
+static WvState *wv_new(const char *name) {
+    WvState *w = wv_find(name);
+    if (w) return w;
+    for (int i = 0; i < WV_MAX; i++) {
+        if (!g_wv[i].used) {
+            memset(&g_wv[i], 0, sizeof(g_wv[i]));
+            g_wv[i].used = 1;
+            g_wv[i].alpha = 1.0f;
+            snprintf(g_wv[i].name, sizeof(g_wv[i].name), "%s", name);
+            return &g_wv[i];
+        }
+    }
+    return NULL;
+}
+
+/* Queued guest-side events (fired from inside dispatch_method_locked, which
+ * already holds jni_mtx — UnitySendMessage must run outside it). The queue
+ * holds ready-made OnJavaMessage args: "<name>@<method>@<param>". */
+#define WV_EV_CAP 32
+static char wv_ev_q[WV_EV_CAP][1024];
+static int wv_ev_head = 0, wv_ev_tail = 0;
+static void wv_event_locked(const char *name, const char *method, const char *param) {
+    int next = (wv_ev_tail + 1) % WV_EV_CAP;
+    if (next == wv_ev_head) return;
+    snprintf(wv_ev_q[wv_ev_tail], sizeof(wv_ev_q[0]), "%s@%s@%s",
+             name ? name : "", method ? method : "", param ? param : "");
+    wv_ev_q[wv_ev_tail][sizeof(wv_ev_q[0]) - 1] = 0;
+    wv_ev_tail = next;
+}
+
+/* Deliver one "<name>@<method>@<param>" message to
+ * UniWebViewAndroidStaticListener.OnJavaMessage. Call WITHOUT holding jni_mtx. */
+static void wv_deliver(const char *msg) {
+    if (!fn_nativeUnitySendMessage || !msg || !msg[0]) return;
+    size_t blen = strlen(msg);
+    lock();
+    void *up_cls = intern_cls_locked("com/unity3d/player/UnityPlayer");
+    void *js_obj = mk_str_utf8_locked("UniWebViewAndroidStaticListener");
+    void *js_mth = mk_str_utf8_locked("OnJavaMessage");
+    void *jb_msg = mk_array_locked("[B", 1, blen);
+    if (jb_msg && blen > 0) memcpy(get_obj(jb_msg)->arr_data, msg, blen);
+    unlock();
+    fn_nativeUnitySendMessage(&g_jni_env, up_cls, js_obj, js_mth, jb_msg);
+    lock();
+    ref_dec_locked(js_obj);
+    ref_dec_locked(js_mth);
+    ref_dec_locked(jb_msg);
+    unlock();
+}
+
+static void wv_op_frame(WvState *w, const char *op) {
+    char en[160];
+    json_escape_str(w->name, en, sizeof(en));
+    input_send_json("{\"t\":\"wv\",\"op\":\"%s\",\"name\":\"%s\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
+                    op, en, w->x, w->y, w->w, w->h);
+}
+static void wv_op_name(WvState *w, const char *op) {
+    char en[160];
+    json_escape_str(w->name, en, sizeof(en));
+    input_send_json("{\"t\":\"wv\",\"op\":\"%s\",\"name\":\"%s\"}", op, en);
 }
 
 static int read_exact(int fd, void *dst, size_t n) {
@@ -1432,6 +1523,189 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         }
         dprintf(2, "[uwr] done %s status=%d body=%zuB\n", url, status_code, blen);
         lock();
+        return res;
+    }
+
+    /* com/onevcat/uniwebview/UniWebViewInterface — DOM iframe webview.
+     * Events back to managed code go through
+     * UniWebViewAndroidStaticListener.OnJavaMessage("<name>@<method>@<param>"). */
+    if (strcmp(cls, "com/onevcat/uniwebview/UniWebViewInterface") == 0) {
+        /* global (nameless) methods — accept, no-op */
+        if (strcmp(name, "prepare") == 0 || strcmp(name, "setLogLevel") == 0 ||
+            strcmp(name, "clearCookies") == 0 || strcmp(name, "setJavaScriptEnabled") == 0 ||
+            strcmp(name, "setAllowAutoPlay") == 0 || strcmp(name, "setAllowJavaScriptOpenWindow") == 0 ||
+            strcmp(name, "setWebContentsDebuggingEnabled") == 0 ||
+            strcmp(name, "clearHttpAuthUsernamePassword") == 0 || strcmp(name, "print") == 0) {
+            return res;
+        }
+        if (strcmp(name, "setCookie") == 0 && nargs >= 2) {
+            snprintf(g_wv_cookie, sizeof(g_wv_cookie), "%s", wv_str_arg(args[1].l));
+            return res;
+        }
+        if (strcmp(name, "getCookie") == 0) {
+            res.l = mk_str_utf8_locked(g_wv_cookie); return res;
+        }
+        const char *wvn = (nargs >= 1) ? wv_str_arg(args[0].l) : "";
+        if (strcmp(name, "init") == 0 && nargs >= 5 && wvn[0]) {
+            WvState *w = wv_new(wvn);
+            if (!w) return res;
+            w->x = args[1].i; w->y = args[2].i; w->w = args[3].i; w->h = args[4].i;
+            char en[160]; json_escape_str(w->name, en, sizeof(en));
+            input_send_json("{\"t\":\"wv\",\"op\":\"init\",\"name\":\"%s\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
+                            en, w->x, w->y, w->w, w->h);
+            dprintf(2, "[wv] init %s %d,%d %dx%d\n", w->name, w->x, w->y, w->w, w->h);
+            return res;
+        }
+        WvState *w = wvn[0] ? wv_find(wvn) : NULL;
+        if (!w) return res;
+        if (strcmp(name, "destroy") == 0) {
+            wv_op_name(w, "destroy");
+            dprintf(2, "[wv] destroy %s\n", w->name);
+            w->used = 0;
+            return res;
+        }
+        if (strcmp(name, "load") == 0 && nargs >= 2) {
+            snprintf(w->url, sizeof(w->url), "%s", wv_str_arg(args[1].l));
+            /* file:// loads outside apk_assets live on the guest fs — the
+               server can't see them, so ship the bytes as an html op. */
+            if (strncmp(w->url, "file:///", 8) == 0 &&
+                strncmp(w->url, "file:///android_asset/", 22) != 0) {
+                int fd = open(w->url + 7, 0 /* O_RDONLY */);
+                if (fd >= 0) {
+                    size_t cap = 1u << 20;
+                    char *html = malloc(cap);
+                    size_t nr = 0;
+                    while (html && nr < cap - 1) {
+                        ssize_t rd = read(fd, html + nr, cap - 1 - nr);
+                        if (rd <= 0) break;
+                        nr += (size_t)rd;
+                    }
+                    close(fd);
+                    if (html && nr) {
+                        html[nr] = 0;
+                        char *eh = malloc(nr * 2 + 1);
+                        if (eh) {
+                            json_escape_str(html, eh, nr * 2 + 1);
+                            char en[160], eb[800];
+                            json_escape_str(w->name, en, sizeof(en));
+                            json_escape_str(w->url, eb, sizeof(eb));
+                            input_send_json("{\"t\":\"wv\",\"op\":\"html\",\"name\":\"%s\",\"html\":\"%s\",\"base\":\"%s\"}",
+                                            en, eh, eb);
+                            free(eh);
+                        }
+                        free(html);
+                        dprintf(2, "[wv] load %s -> %s (file %zuB)\n", w->name, w->url, nr);
+                        return res;
+                    }
+                    free(html);
+                }
+            }
+            char en[160], eu[800];
+            json_escape_str(w->name, en, sizeof(en));
+            json_escape_str(w->url, eu, sizeof(eu));
+            input_send_json("{\"t\":\"wv\",\"op\":\"load\",\"name\":\"%s\",\"url\":\"%s\"}", en, eu);
+            dprintf(2, "[wv] load %s -> %s\n", w->name, w->url);
+            return res;
+        }
+        if (strcmp(name, "loadHTMLString") == 0 && nargs >= 2) {
+            const char *html = wv_str_arg(args[1].l);
+            snprintf(w->url, sizeof(w->url), "%s", (nargs >= 3) ? wv_str_arg(args[2].l) : "");
+            size_t hl = strlen(html);
+            char *eh = malloc(hl * 2 + 1);
+            if (eh) {
+                json_escape_str(html, eh, hl * 2 + 1);
+                char en[160], eb[800];
+                json_escape_str(w->name, en, sizeof(en));
+                json_escape_str(w->url, eb, sizeof(eb));
+                input_send_json("{\"t\":\"wv\",\"op\":\"html\",\"name\":\"%s\",\"html\":\"%s\",\"base\":\"%s\"}", en, eh, eb);
+                free(eh);
+            }
+            return res;
+        }
+        if (strcmp(name, "getUrl") == 0) { res.l = mk_str_utf8_locked(w->url); return res; }
+        if (strcmp(name, "getHTMLContent") == 0) { res.l = mk_str_utf8_locked(""); return res; }
+        if (strcmp(name, "reload") == 0) { wv_op_name(w, "reload"); return res; }
+        if (strcmp(name, "stop") == 0) { wv_op_name(w, "stop"); return res; }
+        if (strcmp(name, "goBack") == 0) { wv_op_name(w, "goback"); return res; }
+        if (strcmp(name, "goForward") == 0) { wv_op_name(w, "gofwd"); return res; }
+        if (strcmp(name, "canGoBack") == 0 || strcmp(name, "canGoForward") == 0) {
+            res.z = 0; return res;
+        }
+        if (strcmp(name, "setFrame") == 0 && nargs >= 5) {
+            w->x = args[1].i; w->y = args[2].i; w->w = args[3].i; w->h = args[4].i;
+            wv_op_frame(w, "frame"); return res;
+        }
+        if (strcmp(name, "setPosition") == 0 && nargs >= 3) {
+            w->x = args[1].i; w->y = args[2].i;
+            wv_op_frame(w, "frame"); return res;
+        }
+        if (strcmp(name, "setSize") == 0 && nargs >= 3) {
+            w->w = args[1].i; w->h = args[2].i;
+            wv_op_frame(w, "frame"); return res;
+        }
+        if (strcmp(name, "show") == 0) {
+            w->shown = 1;
+            wv_op_name(w, "show");
+            wv_event_locked(w->name, "ShowTransitionFinished", (nargs >= 5) ? wv_str_arg(args[4].l) : "");
+            res.z = 1; return res;
+        }
+        if (strcmp(name, "hide") == 0) {
+            w->shown = 0;
+            wv_op_name(w, "hide");
+            wv_event_locked(w->name, "HideTransitionFinished", (nargs >= 5) ? wv_str_arg(args[4].l) : "");
+            res.z = 1; return res;
+        }
+        if (strcmp(name, "showWebViewDialog") == 0 && nargs >= 2) {
+            w->shown = args[1].z ? 1 : 0;
+            wv_op_name(w, w->shown ? "show" : "hide");
+            return res;
+        }
+        if (strcmp(name, "animateTo") == 0 && nargs >= 5) {
+            w->x = args[1].i; w->y = args[2].i; w->w = args[3].i; w->h = args[4].i;
+            wv_op_frame(w, "frame");
+            const char *ident = "";
+            for (int i = 5; i < nargs; i++) ident = wv_str_arg(args[i].l);
+            wv_event_locked(w->name, "AnimateToFinished", ident);
+            res.z = 1; return res;
+        }
+        if ((strcmp(name, "evaluateJavaScript") == 0 || strcmp(name, "addJavaScript") == 0) && nargs >= 2) {
+            const char *js = wv_str_arg(args[1].l);
+            const char *ident = (nargs >= 3) ? wv_str_arg(args[2].l) : "";
+            char en[160], ej[700], ei[80];
+            json_escape_str(w->name, en, sizeof(en));
+            json_escape_str(js, ej, sizeof(ej));
+            json_escape_str(ident, ei, sizeof(ei));
+            input_send_json("{\"t\":\"wv\",\"op\":\"%s\",\"name\":\"%s\",\"id\":\"%s\",\"js\":\"%s\"}",
+                            name[0] == 'e' ? "eval" : "addjs", en, ei, ej);
+            return res;
+        }
+        if (strcmp(name, "setWebViewAlpha") == 0 && nargs >= 2) {
+            w->alpha = args[1].f;
+            char en[160]; json_escape_str(w->name, en, sizeof(en));
+            input_send_json("{\"t\":\"wv\",\"op\":\"alpha\",\"name\":\"%s\",\"a\":%.3f}", en, w->alpha);
+            return res;
+        }
+        if (strcmp(name, "getWebViewAlpha") == 0) { res.f = w->alpha; return res; }
+        if (strcmp(name, "getUserAgent") == 0) {
+            res.l = mk_str_utf8_locked(w->ua[0] ? w->ua :
+                "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+            return res;
+        }
+        if (strcmp(name, "setUserAgent") == 0 && nargs >= 2) {
+            snprintf(w->ua, sizeof(w->ua), "%s", wv_str_arg(args[1].l));
+            return res;
+        }
+        if (strcmp(name, "scrollTo") == 0 && nargs >= 3) {
+            char en[160]; json_escape_str(w->name, en, sizeof(en));
+            input_send_json("{\"t\":\"wv\",\"op\":\"scroll\",\"name\":\"%s\",\"x\":%d,\"y\":%d}", en, args[1].i, args[2].i);
+            return res;
+        }
+        /* remaining setters / scheme & trust-list mutations — accept silently */
+        if (strncmp(name, "set", 3) == 0 || strncmp(name, "add", 3) == 0 ||
+            strncmp(name, "remove", 6) == 0 || strcmp(name, "cleanCache") == 0) {
+            return res;
+        }
+        log_miss_locked("M", cls, name, m->sig);
         return res;
     }
 
@@ -3313,7 +3587,17 @@ int main(int argc, char **argv, char **envp) {
                     ref_dec_locked(jb_msg);
                     unlock();
                 }
+            } else if (ev.kind == 10) {
+                /* page -> webview event: text is "<name>@<method>@<param>" */
+                dprintf(2, "[wv] event %s\n", ev.text);
+                wv_deliver(ev.text);
             }
+        }
+        /* Deliver queued UniWebView events fired from inside dispatch */
+        while (wv_ev_head != wv_ev_tail) {
+            char *mmsg = wv_ev_q[wv_ev_head];
+            wv_ev_head = (wv_ev_head + 1) % WV_EV_CAP;
+            wv_deliver(mmsg);
         }
         if (g_paused) {
             usleep(50000);

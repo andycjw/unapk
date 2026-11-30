@@ -3558,6 +3558,7 @@ int main(int argc, char **argv, char **envp) {
     void (*fn_set_tfr)(int) = NULL;
     void (*fn_set_vs)(int) = NULL;
     int fps_icalls_resolved = 0;
+    double last_fps_apply = 0.0;
 
     uint64_t il_logged = 0;
     uint64_t last_draws = 0, last_swaps = 0;
@@ -3691,7 +3692,10 @@ int main(int argc, char **argv, char **envp) {
         }
         /* Pin UnityMain to its first allowed cpu once worker/FMOD threads have spawned so that vCPU's JIT cache stays warm */
         if (i == 5) g_main_cpu = pin_to_allowed_nth(0);
-        if (g_target_fps > 0 && g_il2cpp_handle && !fps_icalls_resolved) {
+        /* Uncap Unity's limiter regardless of g_target_fps — at fps=0 our own
+         * pacer is off, but without this override the game's quality level
+         * leaves vSyncCount=2, which self-paces to every other vsync (30fps). */
+        if (g_il2cpp_handle && !fps_icalls_resolved) {
             void *(*resolve_icall)(const char *) = (void *(*)(const char *))dlsym(g_il2cpp_handle, "il2cpp_resolve_icall");
             if (resolve_icall) {
                 fn_set_tfr = (void (*)(int))resolve_icall("UnityEngine.Application::set_targetFrameRate");
@@ -3704,9 +3708,12 @@ int main(int argc, char **argv, char **envp) {
         }
         /* Leave Unity's internal frame limiter uncapped: it pads nativeRender
          * to its own clock which stacks badly with our outer pacer (measured:
-         * 60fps target -> ~19ms frames). Re-applied every 150 frames — game
-         * code resets vSyncCount/targetFrameRate via icalls we can't see. */
-        if (fps_icalls_resolved && i % 150 == 0) {
+         * 60fps target -> ~19ms frames). Re-applied every 500ms — game code
+         * resets vSyncCount via icalls we can't see (vSyncCount=2 -> locked
+         * 30fps; a frame-based poll would leave it stuck for seconds at
+         * low fps, so poll by wall clock). */
+        if (fps_icalls_resolved && ft0 - last_fps_apply > 500.0) {
+            last_fps_apply = ft0;
             if (fn_set_vs) fn_set_vs(0);
             if (fn_set_tfr) fn_set_tfr(240);
         }
@@ -3737,8 +3744,9 @@ int main(int argc, char **argv, char **envp) {
         }
         if (nframes <= 0 && swaps > 10) {
             double fms = now_ms() - ft0;
-            double budget = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps - 0.5) : 15.0;
-            if (budget < 7.0) budget = 7.0;
+            /* fps=0: no pacing — free-run at render speed */
+            double budget = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps - 0.5) : 0.0;
+            if (g_target_fps > 0 && budget < 7.0) budget = 7.0;
             if (fms < budget) {
                 /* clock_nanosleep(ABSTIME) overshoots its deadline ~2-3ms under
                  * unkernel — sleep early, then spin the remainder so the frame

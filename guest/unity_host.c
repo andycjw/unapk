@@ -44,6 +44,8 @@ extern int clock_nanosleep(int clk_id, int flags, const struct timespec *req, st
 extern int usleep(unsigned int usec);
 extern long sysconf(int name);
 extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
+extern int sched_getaffinity(int pid, size_t cpusetsize, void *mask);
+extern int getpid(void);
 extern int mkdir(const char *path, unsigned int mode);
 extern int access(const char *path, int mode);
 extern int open(const char *path, int flags, ...);
@@ -3114,17 +3116,77 @@ static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static volatile int g_paused = 0;
 
-static void pin_to_cpu(int cpu) {
-    long n = sysconf(84); /* _SC_NPROCESSORS_ONLN */
-    if (n < 2) return;
-    unsigned long mask = 1UL << ((unsigned int)cpu % (unsigned int)n);
-    sched_setaffinity(0, sizeof(mask), &mask);
+/* The app's cpuset is narrower than online cpus (under unapk the app gets
+ * 4-7 while 0-3 belong to the kernel side), so affinity requests must pick
+ * from the thread's own allowed mask, not a hardcoded cpu index. Pins the
+ * calling thread to the n-th cpu in its allowed set; returns that cpu. */
+static unsigned long g_wide_mask = 0;
+static int g_main_cpu = -1;
+/* UNAPK_FRAMEDBG=1: per-frame timing aggregates (render call ms, frame
+ * period, lag between the looper's vsync post and the next render entry). */
+static volatile double g_vs_post_ms = 0.0;
+static int g_framedbg = 0;
+static int pin_to_allowed_nth(int n) {
+    unsigned long m = 0;
+    if (sched_getaffinity(0, sizeof(m), &m) != 0 || !m) return -1;
+    int seen = -1;
+    for (int i = 0; i < 64; i++) {
+        if (!(m & (1UL << i))) continue;
+        if (++seen == n) {
+            unsigned long one = 1UL << i;
+            sched_setaffinity(0, sizeof(one), &one);
+            g_wide_mask = m;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* UnityMain is pinned to one cpu for JIT-cache locality, but threads it
+ * spawns afterwards inherit that mask and then contend with UnityMain on
+ * the same vCPU. Sweep any task still masked to UnityMain's cpu back to the
+ * process-wide mask. Threads that deliberately self-pin elsewhere (this
+ * looper, the audio pump) don't match, so they're left alone. */
+static void unpin_inherited_maincpu(void) {
+    /* no-op when the wide mask is a single cpu (nothing to spread onto) */
+    if (g_main_cpu < 0 || !(g_wide_mask & (g_wide_mask - 1))) return;
+    void *d = opendir("/proc/self/task");
+    if (!d) return;
+    int main_tid = getpid();
+    struct bionic_dirent *de;
+    char path[80], buf[4096];
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        long tid = strtol(de->d_name, NULL, 10);
+        if (tid == main_tid) continue;
+        snprintf(path, sizeof(path), "/proc/self/task/%s/status", de->d_name);
+        int fd = open(path, 0);
+        if (fd < 0) continue;
+        int n = (int)read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        const char *cp = strstr(buf, "Cpus_allowed_list:");
+        if (!cp) continue;
+        cp += 18;
+        while (*cp == ' ' || *cp == '\t') cp++;
+        char *end = NULL;
+        long cpn = strtol(cp, &end, 10);
+        if (end == cp || (*end != '\n' && *end != '\r' && *end != 0)) continue;
+        if (cpn != g_main_cpu) continue;
+        sched_setaffinity((int)tid, sizeof(g_wide_mask), &g_wide_mask);
+        dprintf(2, "[affinity] unpinned tid=%ld (was cpu%d-only)\n", tid, g_main_cpu);
+    }
+    closedir(d);
 }
 
 static void *looper_thread_fn(void *arg) {
     (void)arg;
-    pin_to_cpu(1);
+    pin_to_allowed_nth(1);
+    double last_sweep_ms = 0.0;
     for (;;) {
+        double now0 = now_ms();
+        if (now0 - last_sweep_ms > 2000.0) { last_sweep_ms = now0; unpin_inherited_maincpu(); }
         pthread_mutex_lock(loop_mtx);
         while (loop_head == loop_tail) {
             pthread_cond_wait(loop_cond, loop_mtx);
@@ -3140,7 +3202,9 @@ static void *looper_thread_fn(void *arg) {
             if (next_vsync_ms <= 0.0 || now - next_vsync_ms > 100.0) next_vsync_ms = now + period;
             else next_vsync_ms += period;
             if (next_vsync_ms > now) {
-                sleep_abs_ms(next_vsync_ms);
+                /* same wake-overshoot fix as the frame pacer: sleep early, spin the rest */
+                if (next_vsync_ms - now > 2.5) sleep_abs_ms(next_vsync_ms - 2.5);
+                while (now_ms() < next_vsync_ms) {}
             }
             while (g_paused) { usleep(50000); next_vsync_ms = 0.0; }
         }
@@ -3191,7 +3255,9 @@ static void *looper_thread_fn(void *arg) {
                 pin_obj_locked(g_vsync_arr);
                 ((void **)get_obj(g_vsync_arr)->arr_data)[0] = g_vsync_long;
             }
-            obj_set_u64_locked(get_obj(g_vsync_long), "longVal", (uint64_t)(now_ms() * 1000000.0));
+            double vp = now_ms();
+            obj_set_u64_locked(get_obj(g_vsync_long), "longVal", (uint64_t)(vp * 1000000.0));
+            g_vs_post_ms = vp;
             box_args = g_vsync_arr;
         }
         JObj *po = get_obj(proxy);
@@ -3448,6 +3514,7 @@ int main(int argc, char **argv, char **envp) {
 
     const char *uidiag_env = getenv("UNAPK_UIDIAG");
     int enable_uidiag = (uidiag_env && uidiag_env[0] == '1');
+    { const char *fd = getenv("UNAPK_FRAMEDBG"); g_framedbg = (fd && fd[0] == '1'); }
     const char *nf_env = getenv("NFRAMES");
     if (!nf_env) nf_env = getenv("UNAPK_FRAMES");
     int nframes = nf_env ? (int)strtol(nf_env, NULL, 10) : 60;
@@ -3488,12 +3555,9 @@ int main(int argc, char **argv, char **envp) {
     const char *fps_env = getenv("UNAPK_FPS");
     if (fps_env && *fps_env) g_target_fps = (int)strtol(fps_env, NULL, 10);
     if (g_target_fps < 0 || g_target_fps > 120) g_target_fps = 60;
-    int (*fn_get_tfr)(void) = NULL;
     void (*fn_set_tfr)(int) = NULL;
-    int (*fn_get_vs)(void) = NULL;
     void (*fn_set_vs)(int) = NULL;
     int fps_icalls_resolved = 0;
-    int fps_override_logged = 0;
 
     uint64_t il_logged = 0;
     uint64_t last_draws = 0, last_swaps = 0;
@@ -3605,32 +3669,46 @@ int main(int argc, char **argv, char **envp) {
             continue;
         }
 
+        static double s_lag = 0, s_rms = 0, s_per = 0, s_lagmx = 0, s_rmx = 0;
+        static int s_n = 0, s_over = 0;
+        static double s_prev_ft0 = 0;
+        double r0 = g_framedbg ? now_ms() : 0;
         int r = fn_nativeRender ? fn_nativeRender(&g_jni_env, g_unity_player) : -1;
-        /* Pin UnityMain to CPU 0 once worker/FMOD threads have spawned so CPU 0 JIT cache stays warm */
-        if (i == 5) pin_to_cpu(0);
-        if (g_target_fps > 0 && g_il2cpp_handle && (!fps_icalls_resolved || (i % 30 == 0))) {
-            if (!fps_icalls_resolved) {
-                void *(*resolve_icall)(const char *) = (void *(*)(const char *))dlsym(g_il2cpp_handle, "il2cpp_resolve_icall");
-                if (resolve_icall) {
-                    fn_get_tfr = (int (*)(void))resolve_icall("UnityEngine.Application::get_targetFrameRate");
-                    fn_set_tfr = (void (*)(int))resolve_icall("UnityEngine.Application::set_targetFrameRate");
-                    fn_get_vs  = (int (*)(void))resolve_icall("UnityEngine.QualitySettings::get_vSyncCount");
-                    fn_set_vs  = (void (*)(int))resolve_icall("UnityEngine.QualitySettings::set_vSyncCount");
-                }
-                if (fn_set_tfr || fn_set_vs) fps_icalls_resolved = 1;
+        if (g_framedbg) {
+            double rms = now_ms() - r0;
+            double lag = (g_vs_post_ms > 0) ? (r0 - g_vs_post_ms) : 0;
+            double per = (s_prev_ft0 > 0) ? (ft0 - s_prev_ft0) : 0;
+            s_lag += lag; s_rms += rms; s_per += per; s_n++;
+            if (lag > s_lagmx) s_lagmx = lag;
+            if (rms > s_rmx) s_rmx = rms;
+            if (per > 17.0) s_over++;
+            s_prev_ft0 = ft0;
+            if (s_n >= 300) {
+                dprintf(1, "[fdbg] n=%d render=%.2f/%.1fms lag=%.2f/%.1fms period=%.2fms over17=%d\n",
+                        s_n, s_rms / s_n, s_rmx, s_lag / s_n, s_lagmx, s_per / s_n, s_over);
+                s_lag = s_rms = s_per = s_lagmx = s_rmx = 0; s_n = s_over = 0;
             }
-            if (fps_icalls_resolved) {
-                int cur_tfr = fn_get_tfr ? fn_get_tfr() : -999;
-                int cur_vs  = fn_get_vs  ? fn_get_vs()  : -999;
-                if ((fn_set_tfr && cur_tfr != g_target_fps) || (fn_set_vs && cur_vs != 0)) {
-                    if (!fps_override_logged) {
-                        dprintf(1, "[fps] override targetFrameRate %d->%d vSyncCount %d->0\n", cur_tfr, g_target_fps, cur_vs);
-                        fps_override_logged = 1;
-                    }
-                    if (fn_set_vs) fn_set_vs(0);
-                    if (fn_set_tfr) fn_set_tfr(g_target_fps);
-                }
+        }
+        /* Pin UnityMain to its first allowed cpu once worker/FMOD threads have spawned so that vCPU's JIT cache stays warm */
+        if (i == 5) g_main_cpu = pin_to_allowed_nth(0);
+        if (g_target_fps > 0 && g_il2cpp_handle && !fps_icalls_resolved) {
+            void *(*resolve_icall)(const char *) = (void *(*)(const char *))dlsym(g_il2cpp_handle, "il2cpp_resolve_icall");
+            if (resolve_icall) {
+                fn_set_tfr = (void (*)(int))resolve_icall("UnityEngine.Application::set_targetFrameRate");
+                fn_set_vs  = (void (*)(int))resolve_icall("UnityEngine.QualitySettings::set_vSyncCount");
             }
+            if (fn_set_tfr || fn_set_vs) {
+                fps_icalls_resolved = 1;
+                dprintf(1, "[fps] override resolved tfr=%d vs=%d\n", !!fn_set_tfr, !!fn_set_vs);
+            }
+        }
+        /* Leave Unity's internal frame limiter uncapped: it pads nativeRender
+         * to its own clock which stacks badly with our outer pacer (measured:
+         * 60fps target -> ~19ms frames). Re-applied every 150 frames — game
+         * code resets vSyncCount/targetFrameRate via icalls we can't see. */
+        if (fps_icalls_resolved && i % 150 == 0) {
+            if (fn_set_vs) fn_set_vs(0);
+            if (fn_set_tfr) fn_set_tfr(240);
         }
         LibBases lb = {0, il_logged};
         if (!il_logged) dl_iterate_phdr(phdr_cb, &lb);
@@ -3661,7 +3739,14 @@ int main(int argc, char **argv, char **envp) {
             double fms = now_ms() - ft0;
             double budget = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps - 0.5) : 15.0;
             if (budget < 7.0) budget = 7.0;
-            if (fms < budget) sleep_abs_ms(ft0 + budget);
+            if (fms < budget) {
+                /* clock_nanosleep(ABSTIME) overshoots its deadline ~2-3ms under
+                 * unkernel — sleep early, then spin the remainder so the frame
+                 * period lands on target. */
+                double target = ft0 + budget;
+                if (fms < budget - 2.5) sleep_abs_ms(target - 2.5);
+                while (now_ms() < target) {}
+            }
         } else if (nframes > 0) {
             usleep(1000);
         }

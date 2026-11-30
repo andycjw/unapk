@@ -25,6 +25,7 @@ extern int clock_gettime(int clk_id, struct timespec *tp);
 extern int clock_nanosleep(int clk_id, int flags, const struct timespec *req, struct timespec *rem);
 extern long sysconf(int name);
 extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
+extern int sched_getaffinity(int pid, size_t cpusetsize, void *mask);
 extern int pthread_mutex_init(void *m, const void *attr);
 extern int pthread_mutex_lock(void *m);
 extern int pthread_mutex_unlock(void *m);
@@ -267,11 +268,20 @@ static void open_audio_vsock(PlayerObj *pl) {
 
 static void *audio_pump_thread(void *arg) {
     PlayerObj *pl = (PlayerObj *)arg;
-    /* Pin audio pump to CPU 1 on SMP so UnityMain keeps CPU 0 JIT cache warm */
-    long ncpu = sysconf(84); /* _SC_NPROCESSORS_ONLN */
-    if (ncpu >= 2) {
-        unsigned long mask = 1UL << 1;
-        sched_setaffinity(0, sizeof(mask), &mask);
+    /* Pin audio pump to the second allowed cpu so UnityMain keeps its vCPU's JIT cache warm */
+    {
+        unsigned long allowed = 0;
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && allowed) {
+            int seen = -1;
+            for (int i = 0; i < 64; i++) {
+                if (!(allowed & (1UL << i))) continue;
+                if (++seen == 1) {
+                    unsigned long mask = 1UL << i;
+                    sched_setaffinity(0, sizeof(mask), &mask);
+                    break;
+                }
+            }
+        }
     }
     open_audio_vsock(pl);
     uint64_t next_us = mono_us();

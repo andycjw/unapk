@@ -63,6 +63,16 @@
     background: rgba(18, 22, 34, 0.85); color: #cbd5e1; border: 1px solid rgba(100, 116, 150, 0.45);
     border-radius: 999px; padding: 5px 9px; font-size: 11px; backdrop-filter: blur(4px);
   }
+  #fab-snd { position: relative; }
+  #fab-snd:hover::after { content: ""; position: absolute; top: 100%; left: -14px; right: -14px; height: 100px; }
+  #fab-vol {
+    display: none; position: absolute; top: calc(100% + 6px); left: 50%; z-index: 1;
+    transform: translateX(-50%); width: 26px; height: 88px;
+    writing-mode: vertical-lr; direction: rtl;
+    background: rgba(18, 22, 34, 0.85); border: 1px solid rgba(100, 116, 150, 0.45);
+    border-radius: 999px; padding: 0; backdrop-filter: blur(4px);
+  }
+  #fab-snd:hover #fab-vol, #fab-vol:active { display: block; }
   #kb-modal, #alert-modal {
     position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
     background: rgba(0,0,0,0.72); z-index: 40;
@@ -93,6 +103,7 @@
     padding: 6px 10px; cursor: pointer; font-family: inherit; font-size: 12px;
   }
   button:hover { background: #2d3852; }
+  input[type="range"] { width: 80px; accent-color: #8fa8dd; }
   #panel {
     flex: 1; display: flex; flex-direction: column; padding: 10px 14px; gap: 8px;
     min-width: 320px; border-left: 1px solid #202636; background: #0c0e14; z-index: 25;
@@ -122,7 +133,10 @@
     <button id="boot-show-log" class="boot-err-btn">Show Debug Log</button>
   </div>
   <div id="fab-bar">
-    <button id="fab-mute" title="Toggle Sound">🔊</button>
+    <div id="fab-snd">
+      <button id="fab-mute" title="Toggle Sound">🔊</button>
+      <input id="fab-vol" type="range" min="0" max="100" value="100" title="Volume">
+    </div>
     <button id="fab-debug" title="Show Debug Panel (D)">Debug</button>
   </div>
   <div id="kb-modal">
@@ -150,6 +164,7 @@
   <div class="row">
     <strong id="app-title" style="font-size:14px">unapk</strong>
     <button id="btn-mute">Sound: ON</button>
+    <input id="vol" type="range" min="0" max="100" value="100" title="Volume">
     <button id="btn-back">Back</button>
     <button id="btn-sync">Sync Save</button>
     <button id="btn-dump" style="display:none">UI Tree</button>
@@ -760,7 +775,7 @@ function ensureAudioContext(sampleRate = 48000) {
     if (!AC) return null;
     audioCtx = new AC({ sampleRate: sampleRate || 48000 });
     audioGain = audioCtx.createGain();
-    audioGain.gain.value = audioStats.muted ? 0 : 1;
+    audioGain.gain.value = audioStats.muted ? 0 : audioStats.volume;
     audioGain.connect(audioCtx.destination);
     audioCtx.onstatechange = () => { audioStats.acState = audioCtx.state; };
     audioStats.acState = audioCtx.state;
@@ -811,15 +826,39 @@ function unlockAudio() {
 window.addEventListener("pointerdown", unlockAudio, { passive: true });
 window.addEventListener("keydown", unlockAudio, { passive: true });
 
+{
+  const storedVol = localStorage.getItem("unapk:vol");
+  audioStats.volume = storedVol === null ? 1 : Math.min(1, Math.max(0, Number(storedVol) || 0));
+}
+function applyVolume() {
+  if (audioGain && audioCtx) audioGain.gain.setValueAtTime(audioStats.muted ? 0 : audioStats.volume, audioCtx.currentTime);
+  for (const id of ["vol", "fab-vol"]) {
+    const el = document.getElementById(id);
+    if (el) el.value = audioStats.muted ? 0 : Math.round(audioStats.volume * 100);
+  }
+  const off = audioStats.muted || audioStats.volume === 0;
+  document.getElementById("btn-mute").textContent = off ? "Sound: OFF" : "Sound: ON";
+  document.getElementById("fab-mute").textContent = off ? "🔇" : "🔊";
+}
 function toggleMute() {
   audioStats.muted = !audioStats.muted;
-  const ac = ensureAudioContext(audioStats.sampleRate || 48000);
-  if (audioGain && ac) audioGain.gain.setValueAtTime(audioStats.muted ? 0 : 1, ac.currentTime);
-  document.getElementById("btn-mute").textContent = audioStats.muted ? "Sound: OFF" : "Sound: ON";
-  document.getElementById("fab-mute").textContent = audioStats.muted ? "🔇" : "🔊";
+  ensureAudioContext(audioStats.sampleRate || 48000);
+  applyVolume();
 }
 document.getElementById("btn-mute").onclick = toggleMute;
 document.getElementById("fab-mute").onclick = toggleMute;
+for (const id of ["vol", "fab-vol"]) {
+  const el = document.getElementById(id);
+  el.onpointerdown = (e) => el.setPointerCapture(e.pointerId);
+  el.oninput = () => {
+    audioStats.volume = el.value / 100;
+    audioStats.muted = false;
+    localStorage.setItem("unapk:vol", String(audioStats.volume));
+    ensureAudioContext(audioStats.sampleRate || 48000);
+    applyVolume();
+  };
+}
+applyVolume();
 
 async function handleAudioConn(conn) {
   audioStats.connected = true;
@@ -1245,7 +1284,7 @@ setInterval(() => {
   hudEl.textContent =
     `gstate=${state.gtype}  frame=${state.frame}  fps=${fps.toFixed(1)}  swaps=${glStats.swaps}  draws=${glStats.draws}  objs=${state.objs ?? 0}  ${vmInfo}\n` +
     `progs=${glStats.progsOk}/${glStats.progsFail}  tex=${glStats.texUploads}  glErr=${glStats.exceptions}  tls=${netStats.tls443}  uwr=${netStats.uwr9500} (${(netStats.rxBytes / 1048576).toFixed(1)}MB)\n` +
-    `audio=${audioStats.sampleRate ? `${audioStats.sampleRate}Hz/${audioStats.channels}ch` : "idle"}  chunks=${audioStats.chunks} (nz=${audioStats.nonZeroChunks})  peak=${audioStats.peakAmp}  ac=${audioStats.acState}${audioStats.muted ? " [MUTED]" : ""}`;
+    `audio=${audioStats.sampleRate ? `${audioStats.sampleRate}Hz/${audioStats.channels}ch` : "idle"}  chunks=${audioStats.chunks} (nz=${audioStats.nonZeroChunks})  peak=${audioStats.peakAmp}  ac=${audioStats.acState}${audioStats.muted || audioStats.volume === 0 ? " [MUTED]" : ""}`;
 }, 500);
 
 // Programmatic API for CDP tests & automation

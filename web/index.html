@@ -328,6 +328,11 @@ const MVP0_ORTHO = new Float32Array([2/dispW,0,0,0, 0,2/dispH,0,0, 0,0,-1,0, -1,
 const CLIP0_SCALE = new Float32Array([1/dispW,0,0,0, 0,1/dispH,0,0, 0,0,1,0, 0,0,0,1]);
 
 const glStats = { calls: 0, draws: 0, drawsFb0: 0, swaps: 0, progsOk: 0, progsFail: 0, shFail: 0, texUploads: 0, exceptions: 0, glMs: 0 };
+// ?gldbg=1: per-op histogram, averaged per frame every 300 swaps
+const gldbg = params.get("gldbg") === "1";
+const opHist = new Uint32Array(104), opPrev = new Uint32Array(104);
+let opSwapN = 0;
+const opNames = { 23: "BIND_TEX", 24: "ACTIVE_TEX", 25: "BIND_BUF", 26: "BUF_DATA", 27: "BUF_SUB", 28: "EN_VAA", 29: "DIS_VAA", 30: "VAPTR", 31: "DRAW_E", 32: "DRAW_A", 33: "TEX_IMG", 34: "TEX_SUB", 39: "TEXP_I", 40: "TEXP_F", 44: "CLEAR", 48: "VIEWPORT", 50: "ENABLE", 51: "DISABLE", 55: "BLENDF", 73: "BIND_FB", 79: "BIND_VAO", 83: "SWAP" };
 const netStats = { conns: 0, tls443: 0, http80: 0, uwr9500: 0, txBytes: 0, rxBytes: 0 };
 const audioStats = { connected: false, chunks: 0, nonZeroChunks: 0, bytes: 0, sampleRate: 0, channels: 0, bits: 0, peakAmp: 0, muted: false, acState: "init" };
 const state = {
@@ -397,6 +402,7 @@ function glBindBuf(tgt, id) {
 
 function glDispatch(op, x, fv, pay) {
   glStats.calls++;
+  if (gldbg) opHist[op]++;
   switch (op) {
     case 1: for (const id of glIds(pay)) glObjs.tex.set(id, gl.createTexture()); return; // GEN_TEX
     case 2: for (const id of glIds(pay)) glObjs.buf.set(id, gl.createBuffer()); return; // GEN_BUF
@@ -602,6 +608,19 @@ function glDispatch(op, x, fv, pay) {
     case 82: gl.drawBuffers(glIds(pay)); return; // DRAW_BUFS
     case 83: // SWAP
       glStats.swaps++;
+      if (gldbg && ++opSwapN % 300 === 0) {
+        const rows = [];
+        let uniD = 0;
+        for (let o = 0; o < opHist.length; o++) {
+          const d = opHist[o] - opPrev[o];
+          opPrev[o] = opHist[o];
+          if (o >= 84) uniD += d;
+          else if (d > 0) rows.push([d, opNames[o] || `op${o}`]);
+        }
+        if (uniD > 0) rows.push([uniD, "UNI*"]);
+        rows.sort((a, b) => b[0] - a[0]);
+        log(`[glops] ${rows.slice(0, 15).map(([d, n]) => `${n}=${(d / 300).toFixed(1)}`).join(" ")}`);
+      }
       if (glStats.swaps === 1) hideBootOverlay();
       return;
     default: {

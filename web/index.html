@@ -940,12 +940,13 @@ async function handleAudioConn(conn) {
         }
 
         let peak = 0;
-        let p = pcmOff;
         if (bits === 16) {
+          const aoff = buf.byteOffset + pcmOff;
+          const s16 = (aoff & 1) === 0 ? new Int16Array(buf.buffer, aoff, frameCount * ch) : null;
           for (let i = 0; i < frameCount; i++) {
             for (let c = 0; c < ch; c++) {
-              const s = dv.getInt16(p, true) * (1 / 32768);
-              p += 2;
+              const idx = i * ch + c;
+              const s = (s16 ? s16[idx] : dv.getInt16(aoff + idx * 2, true)) * (1 / 32768);
               batchData[c][batchPos] = s;
               const a = s < 0 ? -s : s;
               if (a > peak) peak = a;
@@ -953,10 +954,12 @@ async function handleAudioConn(conn) {
             if (++batchPos >= BATCH_FRAMES) flushBatch();
           }
         } else if (bits === 32) {
+          const aoff = buf.byteOffset + pcmOff;
+          const f32 = (aoff & 3) === 0 ? new Float32Array(buf.buffer, aoff, frameCount * ch) : null;
           for (let i = 0; i < frameCount; i++) {
             for (let c = 0; c < ch; c++) {
-              const s = dv.getFloat32(p, true);
-              p += 4;
+              const idx = i * ch + c;
+              const s = f32 ? f32[idx] : dv.getFloat32(aoff + idx * 4, true);
               batchData[c][batchPos] = s;
               const a = s < 0 ? -s : s;
               if (a > peak) peak = a;

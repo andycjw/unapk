@@ -24,6 +24,7 @@ extern int socket(int domain, int type, int protocol);
 extern int connect(int fd, const void *addr, uint32_t addrlen);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int close(int fd);
+extern int sched_yield(void);
 
 #define AF_VSOCK 40
 #define SOCK_STREAM 1
@@ -64,7 +65,12 @@ static uint8_t g_txbuf[256 * 1024];
 static size_t g_txlen = 0;
 
 static void gl_lock(void) {
-    while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) {}
+    int spins = 0;
+    while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) {
+        /* the lock is held across blocking vsock writes: yield so a
+         * descheduled holder can finish instead of burning a timeslice */
+        if (++spins >= 32) { sched_yield(); spins = 0; }
+    }
 }
 static void gl_unlock(void) {
     __atomic_store_n(&g_lock, 0, __ATOMIC_RELEASE);

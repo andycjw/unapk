@@ -187,13 +187,16 @@ function isPhoneRatio() {
 function applyPanelVisibility() {
   const show = panelManual !== null ? panelManual : (!isMobileDevice && !isPhoneRatio());
   document.body.classList.toggle("panel-hidden", !show);
+  if (show) {
+    logEl.textContent = logLines.join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+  }
 }
 function togglePanel() {
   const currentlyHidden = document.body.classList.contains("panel-hidden");
   panelManual = currentlyHidden;
   applyPanelVisibility();
 }
-applyPanelVisibility();
 window.addEventListener("resize", applyPanelVisibility);
 window.addEventListener("orientationchange", applyPanelVisibility);
 document.getElementById("btn-hide").onclick = togglePanel;
@@ -219,11 +222,14 @@ const pageT0 = performance.now();
 let bootStageText = "Loading profile...";
 let bootFailed = false;
 const logLines = [];
+applyPanelVisibility();
 function log(s) {
   logLines.push(s);
   if (logLines.length > 500) logLines.shift();
-  logEl.textContent = logLines.join("\n");
-  logEl.scrollTop = logEl.scrollHeight;
+  if (!document.body.classList.contains("panel-hidden")) {
+    logEl.textContent = logLines.join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+  }
   console.log(s);
 }
 function setBootStatus(msg, logIt = false) {

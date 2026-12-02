@@ -39,6 +39,10 @@ if (process.env.UNAPK_PORTMAP) {
 }
 const HOST_REDIRECT = {}; // profile "hosts": hostname -> guest port (/etc/hosts-style)
 for (const [h, gp] of Object.entries(profile.hosts || {})) HOST_REDIRECT[h.toLowerCase()] = Number(gp);
+const WV_ALLOW_HOSTS = new Set([
+  ...Object.keys(HOST_REDIRECT),
+  ...(Array.isArray(profile.webviewHosts) ? profile.webviewHosts.map((h) => String(h).toLowerCase()) : []),
+]);
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const gzCache = new Map();
 
@@ -191,13 +195,110 @@ function fileVer(p) {
 }
 
 // ---- /wv?u=<url> — UniWebView iframe proxy ----
-// Fetches the page server-side so the guest webview iframe isn't subject to
-// X-Frame-Options/CORS. HTML gets <base> + a click interceptor injected so
-// link navigation (and uniwebview:// scheme messages) reach the parent frame.
+// Fetches allowlisted pages server-side so the guest webview iframe works under
+// COEP/X-Frame-Options and resolves profile.hosts against the local backend.
+// Restricts HTTP(S) targets to profile.hosts + profile.webviewHosts (no SSRF /
+// open proxy) and rewrites subresource URLs so the iframe can stay sandboxed
+// without allow-same-origin.
+function isPrivateHostname(host) {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
+    return true;
+  }
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+function resolveWvFetchTarget(rawUrl) {
+  let uu;
+  try { uu = new URL(rawUrl); } catch { return null; }
+  if (uu.protocol !== "http:" && uu.protocol !== "https:") return null;
+  const host = uu.hostname.toLowerCase();
+  if (!WV_ALLOW_HOSTS.has(host)) return null;
+  const gp = HOST_REDIRECT[host];
+  const fetchUrl = new URL(uu.href);
+  if (gp) {
+    // /etc/hosts-style redirect: local backend serves every route in
+    // cleartext (its TLS listener is just a terminating proxy).
+    fetchUrl.hostname = "127.0.0.1";
+    fetchUrl.port = String(PORTMAP[gp] || gp);
+    fetchUrl.protocol = "http:";
+  } else if (isPrivateHostname(host)) {
+    return null;
+  }
+  return { logicalUrl: uu.href, fetchUrl };
+}
+
+function rewriteWvUrl(raw, baseUrl) {
+  const v = String(raw || "").trim();
+  if (!v || v.startsWith("#") || /^(data:|blob:|javascript:|mailto:|tel:|uniwebview:|\/wv\?)/i.test(v)) return null;
+  try {
+    const abs = new URL(v, baseUrl);
+    if (abs.protocol === "file:" && abs.href.startsWith("file:///android_asset/")) {
+      return "/wv?u=" + encodeURIComponent(abs.href);
+    }
+    if ((abs.protocol === "http:" || abs.protocol === "https:") && WV_ALLOW_HOSTS.has(abs.hostname.toLowerCase())) {
+      return "/wv?u=" + encodeURIComponent(abs.href);
+    }
+  } catch {}
+  return null;
+}
+
+function injectWvHtml(html, baseUrl) {
+  let doc = String(html || "");
+  // Rewrite subresource URLs (src/poster, <link href>, CSS url(...)) through /wv
+  // so assets load inside a sandboxed (opaque-origin) iframe without <base>.
+  doc = doc.replace(/\b(src|poster)=(['"])([^'"]+)\2/gi, (m0, attr, q, u) => {
+    const r = rewriteWvUrl(u, baseUrl);
+    return r ? `${attr}=${q}${r}${q}` : m0;
+  });
+  doc = doc.replace(/<link\b[^>]*>/gi, (tag) =>
+    tag.replace(/\bhref=(['"])([^'"]+)\1/i, (m0, q, u) => {
+      const r = rewriteWvUrl(u, baseUrl);
+      return r ? `href=${q}${r}${q}` : m0;
+    })
+  );
+  doc = doc.replace(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi, (m0, q, u) => {
+    const r = rewriteWvUrl(u, baseUrl);
+    return r ? `url(${q}${r}${q})` : m0;
+  });
+  const baseJson = JSON.stringify(String(baseUrl || "")).replace(/</g, "\\u003c");
+  const inj =
+    `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
+    `<script>(function(){var B=${baseJson};` +
+    `document.addEventListener("click",function(e){` +
+    `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
+    `var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;` +
+    `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");return;}` +
+    `var u=h;try{u=B?new URL(h,B).href:a.href;}catch(_){u=a.href||h;}` +
+    `if(u){e.preventDefault();parent.postMessage({unapkWv:"nav",url:u},"*");}` +
+    `},true);` +
+    `window.addEventListener("message",function(e){` +
+    `if(e.source!==parent||!e.data||!e.data.unapkWvCmd)return;var d=e.data;` +
+    `if(d.unapkWvCmd==="eval"||d.unapkWvCmd==="addjs"){` +
+    `var out="",code="0";try{var r=(0,eval)(d.js||"");out=r==null?"":String(r);}catch(err){code="-1";out=String(err);}` +
+    `parent.postMessage({unapkWv:"jsres",op:d.unapkWvCmd,id:d.id||"",code:code,out:out},"*");` +
+    `}else if(d.unapkWvCmd==="reload"){location.reload();}` +
+    `else if(d.unapkWvCmd==="stop"){window.stop();}` +
+    `else if(d.unapkWvCmd==="goback"){history.back();}` +
+    `else if(d.unapkWvCmd==="gofwd"){history.forward();}` +
+    `else if(d.unapkWvCmd==="scroll"){window.scrollTo(d.x|0,d.y|0);}` +
+    `});})();</scr` + `ipt>`;
+  return /<head[^>]*>/i.test(doc) ? doc.replace(/<head[^>]*>/i, (m0) => m0 + inj) : inj + doc;
+}
+
 async function handleWvProxy(req, res) {
   const WVHDR = {
     "Cross-Origin-Embedder-Policy": "credentialless",
-    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "cross-origin",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cache-Control": "no-store",
   };
@@ -207,54 +308,49 @@ async function handleWvProxy(req, res) {
   };
   try {
     const u = new URL(req.url || "", "http://x").searchParams.get("u") || "";
-    const inject = (base) =>
-      `<base href="${String(base).replace(/"/g, "&quot;")}">` +
-      `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
-      `<script>document.addEventListener("click",function(e){` +
-      `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
-      `var h=a.getAttribute("href")||"";` +
-      `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");}` +
-      `else if(a.href){e.preventDefault();parent.postMessage({unapkWv:"nav",url:a.href},"*");}` +
-      `},true);</scr` + `ipt>`;
     if (u.startsWith("file:///android_asset/")) {
-      const rel = decodeURIComponent(u.slice("file:///android_asset/".length));
-      const root = path.join(BUILD_DIR, "work", "app", "apk_assets", "assets");
-      const full = path.normalize(path.join(root, rel));
-      if (!full.startsWith(root) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      const rel = decodeURIComponent(u.slice("file:///android_asset/".length)).replace(/^\/+/, "");
+      const root = path.resolve(BUILD_DIR, "work", "app", "apk_assets", "assets");
+      const full = path.resolve(root, rel);
+      if (!full.startsWith(root + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
         return send(404, "text/plain", "not found");
       }
       const ext = path.extname(full);
       let body = fs.readFileSync(full);
       const ct = MIME[ext] || "application/octet-stream";
       if (/\btext\/html\b/i.test(ct)) {
-        const html = body.toString("utf8");
-        const inj = inject(u.slice(0, u.lastIndexOf("/") + 1));
-        body = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m0) => m0 + inj) : inj + html;
+        body = injectWvHtml(body.toString("utf8"), u);
       }
       return send(200, ct, body);
     }
     if (!/^https?:/i.test(u)) return send(400, "text/plain", "bad url");
-    const uu = new URL(u);
-    const gp = HOST_REDIRECT[uu.hostname.toLowerCase()];
-    if (gp) {
-      // /etc/hosts-style redirect: local backend serves every route in
-      // cleartext (its TLS listener is just a terminating proxy).
-      uu.hostname = "127.0.0.1";
-      uu.port = String(PORTMAP[gp] || gp);
-      uu.protocol = "http:";
+    let cur = resolveWvFetchTarget(u);
+    if (!cur) return send(403, "text/plain", "wv proxy: host not allowed");
+    let resp;
+    for (let hops = 0; hops < 5; hops++) {
+      resp = await fetch(cur.fetchUrl, {
+        redirect: "manual",
+        headers: {
+          "user-agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+          "accept": req.headers["accept"] || "*/*",
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get("location");
+        if (!loc) break;
+        const nextUrl = new URL(loc, cur.logicalUrl).href;
+        cur = resolveWvFetchTarget(nextUrl);
+        if (!cur) return send(403, "text/plain", "wv proxy: redirect host not allowed");
+        continue;
+      }
+      break;
     }
-    const resp = await fetch(uu, {
-      redirect: "follow",
-      headers: {
-        "user-agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-        "accept": req.headers["accept"] || "*/*",
-      },
-    });
+    if (resp.status >= 300 && resp.status < 400 && resp.headers.get("location")) {
+      return send(502, "text/plain", "wv proxy: too many redirects");
+    }
     const ct = resp.headers.get("content-type") || "application/octet-stream";
     if (/\btext\/html\b/i.test(ct)) {
-      let html = await resp.text();
-      const inj = inject(resp.url || u);
-      html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m0) => m0 + inj) : inj + html;
+      const html = injectWvHtml(await resp.text(), cur.logicalUrl);
       return send(resp.status, ct, html);
     }
     const buf = Buffer.from(await resp.arrayBuffer());

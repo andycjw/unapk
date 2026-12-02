@@ -1024,7 +1024,21 @@ function sendInput(kind, x = 0, y = 0, text = "") {
 // ---- UniWebView overlay: DOM iframe positioned over the canvas ----
 const wvViews = new Map();
 const stageEl = document.getElementById("stage");
+const wvAllowHosts = new Set([
+  ...Object.keys(profile.hosts || {}),
+  ...(Array.isArray(profile.webviewHosts) ? profile.webviewHosts : []),
+].map((h) => String(h).toLowerCase()));
 
+function wvIsAllowed(u) {
+  const s = String(u || "");
+  if (s.startsWith("file:///android_asset/")) return true;
+  try {
+    const uu = new URL(s);
+    return (uu.protocol === "http:" || uu.protocol === "https:") && wvAllowHosts.has(uu.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 function wvPayload(id, code, data) {
   return JSON.stringify({ identifier: id, resultCode: code, data: String(data) });
 }
@@ -1042,6 +1056,7 @@ function wvMake(name) {
   wrap.className = "wv-wrap";
   const fr = document.createElement("iframe");
   fr.className = "wv-frame";
+  fr.setAttribute("sandbox", "allow-scripts allow-forms");
   fr.setAttribute("allow", "autoplay; fullscreen; clipboard-write");
   const sp = document.createElement("div");
   sp.className = "wv-spin";
@@ -1062,33 +1077,70 @@ function wvMake(name) {
   return v;
 }
 function wvProxy(u) {
-  if (/^(https?:|file:\/\/\/android_asset\/)/i.test(u)) return "/wv?u=" + encodeURIComponent(u);
+  if (/^(https?:|file:\/\/\/android_asset\/)/i.test(u)) return location.origin + "/wv?u=" + encodeURIComponent(u);
   return u;
 }
+function wvRewriteRef(raw, base) {
+  const s = String(raw || "").trim();
+  if (!s || s.startsWith("#") || /^(data:|blob:|javascript:|mailto:|tel:|uniwebview:)/i.test(s)) return null;
+  try {
+    const abs = base ? new URL(s, base).href : new URL(s).href;
+    if (wvIsAllowed(abs)) return wvProxy(abs);
+  } catch {}
+  return null;
+}
 // Same shim the /wv proxy injects, for srcdoc pages (html op / guest file://
-// loads): hide scrollbars, intercept link clicks, proxy absolute http(s) refs.
-const WV_DOC_INJECT =
-  `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
-  `<script>document.addEventListener("click",function(e){` +
-  `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
-  `var h=a.getAttribute("href")||"";` +
-  `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");}` +
-  `else if(a.href){e.preventDefault();parent.postMessage({unapkWv:"nav",url:a.href},"*");}` +
-  `},true);<\/scr` + `ipt>`;
+// loads): hide scrollbars, intercept link clicks, handle postMessage commands,
+// and rewrite allowlisted subresource refs through /wv.
 function wvDocPrep(html, base) {
   let doc = String(html || "");
-  doc = doc.replace(/\b(src|href)=(['"])(https?:\/\/[^'"]+)\2/gi,
-    (m0, attr, q, u) => `${attr}=${q}${wvProxy(u)}${q}`);
-  doc = doc.replace(/url\(\s*(['"]?)(https?:\/\/[^)'"\s]+)\1\s*\)/gi,
-    (m0, q, u) => `url(${q}${wvProxy(u)}${q})`);
-  const baseTag = base && /^https?:/i.test(base)
-    ? `<base href="${String(base).replace(/"/g, "&quot;")}">` : "";
+  const baseUrl = base && /^(https?:|file:\/\/\/android_asset\/)/i.test(base) ? String(base) : "";
+  doc = doc.replace(/\b(src|poster)=(['"])([^'"]+)\2/gi, (m0, attr, q, u) => {
+    const r = wvRewriteRef(u, baseUrl);
+    return r ? `${attr}=${q}${r}${q}` : m0;
+  });
+  doc = doc.replace(/<link\b[^>]*>/gi, (tag) =>
+    tag.replace(/\bhref=(['"])([^'"]+)\1/i, (m0, q, u) => {
+      const r = wvRewriteRef(u, baseUrl);
+      return r ? `href=${q}${r}${q}` : m0;
+    })
+  );
+  doc = doc.replace(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi, (m0, q, u) => {
+    const r = wvRewriteRef(u, baseUrl);
+    return r ? `url(${q}${r}${q})` : m0;
+  });
+  const baseJson = JSON.stringify(baseUrl).replace(/</g, "\\u003c");
+  const inj =
+    `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
+    `<script>(function(){var B=${baseJson};` +
+    `document.addEventListener("click",function(e){` +
+    `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
+    `var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;` +
+    `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");return;}` +
+    `var u=h;try{u=B?new URL(h,B).href:a.href;}catch(_){u=a.href||h;}` +
+    `if(u){e.preventDefault();parent.postMessage({unapkWv:"nav",url:u},"*");}` +
+    `},true);` +
+    `window.addEventListener("message",function(e){` +
+    `if(e.source!==parent||!e.data||!e.data.unapkWvCmd)return;var d=e.data;` +
+    `if(d.unapkWvCmd==="eval"||d.unapkWvCmd==="addjs"){` +
+    `var out="",code="0";try{var r=(0,eval)(d.js||"");out=r==null?"":String(r);}catch(err){code="-1";out=String(err);}` +
+    `parent.postMessage({unapkWv:"jsres",op:d.unapkWvCmd,id:d.id||"",code:code,out:out},"*");` +
+    `}else if(d.unapkWvCmd==="reload"){location.reload();}` +
+    `else if(d.unapkWvCmd==="stop"){window.stop();}` +
+    `else if(d.unapkWvCmd==="goback"){history.back();}` +
+    `else if(d.unapkWvCmd==="gofwd"){history.forward();}` +
+    `else if(d.unapkWvCmd==="scroll"){window.scrollTo(d.x|0,d.y|0);}` +
+    `});})();<\/scr` + `ipt>`;
   return /<head[^>]*>/i.test(doc)
-    ? doc.replace(/<head[^>]*>/i, (m0) => m0 + baseTag + WV_DOC_INJECT)
-    : baseTag + WV_DOC_INJECT + doc;
+    ? doc.replace(/<head[^>]*>/i, (m0) => m0 + inj)
+    : inj + doc;
 }
-// Link navigation inside the proxied iframe comes back as postMessage from the
-// script injected by /wv (keeps uniwebview:// scheme messages + in-frame nav).
+function wvPostCmd(v, cmd) {
+  if (!v || !v.fr.contentWindow) return;
+  try { v.fr.contentWindow.postMessage(cmd, "*"); } catch {}
+}
+// Link navigation and eval results inside the sandboxed iframe come back as
+// postMessage from the injected shim (verified by e.source === contentWindow).
 window.addEventListener("message", (e) => {
   const d = e.data;
   if (!d || d.unapkWv === undefined) return;
@@ -1096,10 +1148,18 @@ window.addEventListener("message", (e) => {
     if (v.fr.contentWindow !== e.source) continue;
     if (d.unapkWv === "scheme") {
       sendInput(10, 0, 0, `${v.name}@MessageReceived@${d.url}`);
+    } else if (d.unapkWv === "jsres") {
+      const meth = d.op === "eval" ? "EvalJavaScriptFinished" : "AddJavaScriptFinished";
+      sendInput(10, 0, 0, `${v.name}@${meth}@${wvPayload(d.id || "", d.code || "0", d.out || "")}`);
     } else if (d.unapkWv === "nav") {
-      sendInput(10, 0, 0, `${v.name}@PageStarted@${d.url}`);
-      v.url = d.url;
-      v.fr.src = wvProxy(d.url);
+      if (wvIsAllowed(d.url)) {
+        sendInput(10, 0, 0, `${v.name}@PageStarted@${d.url}`);
+        v.url = d.url;
+        v.sp.style.display = "flex";
+        v.fr.src = wvProxy(d.url);
+      } else if (/^https?:/i.test(d.url)) {
+        window.open(d.url, "_blank", "noopener,noreferrer");
+      }
     }
     break;
   }
@@ -1122,6 +1182,11 @@ function wvOp(m) {
     case "load": {
       const nv = v || wvMake(m.name);
       nv.url = m.url || "";
+      if (!wvIsAllowed(nv.url)) {
+        log(`[wv] blocked non-allowlisted url: ${nv.url}`);
+        sendInput(10, 0, 0, `${nv.name}@PageErrorReceived@${wvPayload("", "-1", "host not allowed")}`);
+        break;
+      }
       sendInput(10, 0, 0, `${nv.name}@PageStarted@${nv.url}`);
       nv.sp.style.display = "flex";
       nv.fr.src = wvProxy(nv.url);
@@ -1143,21 +1208,17 @@ function wvOp(m) {
       v.wrap.remove();
       wvViews.delete(m.name);
       break;
-    case "reload": if (v) { try { v.fr.contentWindow.location.reload(); } catch {} } break;
-    case "stop": if (v) { try { v.fr.contentWindow.stop(); } catch {} } break;
-    case "goback": if (v) { try { v.fr.contentWindow.history.back(); } catch {} } break;
-    case "gofwd": if (v) { try { v.fr.contentWindow.history.forward(); } catch {} } break;
+    case "reload": wvPostCmd(v, { unapkWvCmd: "reload" }); break;
+    case "stop": wvPostCmd(v, { unapkWvCmd: "stop" }); break;
+    case "goback": wvPostCmd(v, { unapkWvCmd: "goback" }); break;
+    case "gofwd": wvPostCmd(v, { unapkWvCmd: "gofwd" }); break;
     case "eval": case "addjs": {
       if (!v) break;
-      let out = "", code = "0";
-      try { out = String(v.fr.contentWindow.eval(m.js || "") ?? ""); }
-      catch (e) { code = "-1"; out = String(e); }
-      const meth = m.op === "eval" ? "EvalJavaScriptFinished" : "AddJavaScriptFinished";
-      sendInput(10, 0, 0, `${v.name}@${meth}@${wvPayload(m.id || "", code, out)}`);
+      wvPostCmd(v, { unapkWvCmd: m.op, id: m.id || "", js: m.js || "" });
       break;
     }
     case "alpha": if (v) v.fr.style.opacity = String(m.a ?? 1); break;
-    case "scroll": if (v) { try { v.fr.contentWindow.scrollTo(m.x | 0, m.y | 0); } catch {} } break;
+    case "scroll": wvPostCmd(v, { unapkWvCmd: "scroll", x: m.x | 0, y: m.y | 0 }); break;
   }
 }
 window.addEventListener("resize", () => { for (const v of wvViews.values()) wvPlace(v); });

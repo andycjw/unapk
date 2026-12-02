@@ -34,6 +34,7 @@ fi
 
 BUILD_DIR="$BUILD_ROOT/$PROFILE"
 WORK_DIR="$BUILD_DIR/work"
+HOST_BIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("hostBin","unity_host"))' "$PROFILE_DIR/profile.json")"
 mkdir -p "$BUILD_ROOT" "$WORK_DIR/android/bin" "$WORK_DIR/android/lib64" "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets"
 
 echo "=== [1/6] Installing unkernel npm package ==="
@@ -54,7 +55,9 @@ if [ ! -f "$ALPINE_EROFS" ]; then
 fi
 
 echo "=== [3/6] Extracting Android ARM64 Bionic runtime ==="
-if [ -n "$BIONIC_DIR" ]; then
+if [ "$HOST_BIN" = "dex_host" ]; then
+  echo "  Skipping Bionic extraction (dex_host uses bundled Alpine JVM)"
+elif [ -n "$BIONIC_DIR" ]; then
   [ "$BIONIC_DIR/bin/linker64" -ef "$WORK_DIR/android/bin/linker64" ] || cp "$BIONIC_DIR/bin/linker64" "$WORK_DIR/android/bin/linker64"
   for lib in libc.so libm.so libdl.so libdl_android.so libc++.so libstdc++.so libz.so libc.so.orig; do
     if [ -f "$BIONIC_DIR/lib64/$lib" ] && [ ! "$BIONIC_DIR/lib64/$lib" -ef "$WORK_DIR/android/lib64/$lib" ]; then
@@ -152,20 +155,24 @@ print(0)
   fi
   cp "$WORK_DIR/android/lib64/libc.so" "$WORK_DIR/android/lib64/libc.so.orig"
 fi
-if [ -f "$WORK_DIR/android/lib64/libc.so.orig" ]; then
-  python3 "$ROOT/scripts/patch_bionic_tbi.py" "$WORK_DIR/android/lib64/libc.so.orig" "$WORK_DIR/android/lib64/libc.so"
-else
-  cp "$WORK_DIR/android/lib64/libc.so" "$WORK_DIR/android/lib64/libc.so.orig"
-  python3 "$ROOT/scripts/patch_bionic_tbi.py" "$WORK_DIR/android/lib64/libc.so.orig" "$WORK_DIR/android/lib64/libc.so"
+if [ "$HOST_BIN" != "dex_host" ]; then
+  if [ -f "$WORK_DIR/android/lib64/libc.so.orig" ]; then
+    python3 "$ROOT/scripts/patch_bionic_tbi.py" "$WORK_DIR/android/lib64/libc.so.orig" "$WORK_DIR/android/lib64/libc.so"
+  else
+    cp "$WORK_DIR/android/lib64/libc.so" "$WORK_DIR/android/lib64/libc.so.orig"
+    python3 "$ROOT/scripts/patch_bionic_tbi.py" "$WORK_DIR/android/lib64/libc.so.orig" "$WORK_DIR/android/lib64/libc.so"
+  fi
 fi
 
 echo "=== [4/6] Extracting APK/XAPK ($APK_PATH) ==="
-HOST_BIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("hostBin","unity_host"))' "$PROFILE_DIR/profile.json")"
-rm -rf "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets/assets" "$WORK_DIR/app/app.apk"
+rm -rf "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets/assets" "$WORK_DIR/app/apk_assets/res" "$WORK_DIR/app/app.apk" "$WORK_DIR/app/source.apk" "$WORK_DIR/app/classes.jar"
 mkdir -p "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets/assets"
+if [ "$HOST_BIN" = "dex_host" ]; then
+  cp "$APK_PATH" "$WORK_DIR/app/source.apk"
+fi
 
 python3 - "$APK_PATH" "$WORK_DIR/app" "$BUILD_DIR/movies" "$HOST_BIN" <<'PY'
-import io, os, sys, zipfile
+import io, os, struct, sys, zipfile
 
 pkg_path, app_dir, movies_dir, host_bin = sys.argv[1:5]
 lib_dir = os.path.join(app_dir, "lib")
@@ -175,6 +182,56 @@ unity_skip = {
     "assets/bin/Data/resources.resource",
     "assets/bin/Data/Managed/Metadata/global-metadata.dat",
 }
+
+def parse_arsc_raw_index(arsc):
+    def read_strpool(buf, off):
+        _, hdr_sz, chunk_sz, str_cnt, _, flags, str_start, _ = struct.unpack_from("<HHIIIIII", buf, off)
+        utf8 = bool(flags & (1 << 8))
+        out = []
+        for i in range(str_cnt):
+            so, = struct.unpack_from("<I", buf, off + hdr_sz + i * 4)
+            p = off + str_start + so
+            if utf8:
+                b = buf[p]; p += 1
+                if b & 0x80: p += 1
+                l = buf[p]; p += 1
+                if l & 0x80: l = ((l & 0x7f) << 8) | buf[p]; p += 1
+                out.append(buf[p:p+l].decode("utf-8", "replace"))
+            else:
+                l, = struct.unpack_from("<H", buf, p); p += 2
+                if l & 0x8000:
+                    l2, = struct.unpack_from("<H", buf, p); p += 2
+                    l = ((l & 0x7fff) << 16) | l2
+                out.append(buf[p:p+l*2].decode("utf-16le", "replace"))
+        return out, off + chunk_sz
+    raw_map = {}
+    if len(arsc) < 12:
+        return raw_map
+    gpool, pos = read_strpool(arsc, 12)
+    while pos + 8 <= len(arsc):
+        ctype, chdr, csz = struct.unpack_from("<HHI", arsc, pos)
+        if csz == 0: break
+        if ctype == 0x0200:
+            pkg_id, = struct.unpack_from("<I", arsc, pos + 8)
+            sub, end = pos + chdr, pos + csz
+            while sub + 8 <= end:
+                st, sh, ss = struct.unpack_from("<HHI", arsc, sub)
+                if ss == 0: break
+                if st == 0x0201:
+                    tid = arsc[sub + 8]
+                    ecnt, estart = struct.unpack_from("<II", arsc, sub + 12)
+                    for ei in range(ecnt):
+                        eo, = struct.unpack_from("<I", arsc, sub + sh + ei * 4)
+                        if eo == 0xffffffff: continue
+                        ep = sub + estart + eo
+                        esz, eflags, _ = struct.unpack_from("<HHI", arsc, ep)
+                        if not (eflags & 1):
+                            _, _, vtype, vdata = struct.unpack_from("<HBBI", arsc, ep + esz)
+                            if vtype == 3 and vdata < len(gpool) and gpool[vdata].startswith("res/raw/"):
+                                raw_map[(pkg_id << 24) | (tid << 16) | ei] = gpool[vdata]
+                sub += ss
+        pos += csz
+    return raw_map
 
 def extract_from_apk(z, label):
     has_unity = False
@@ -192,7 +249,7 @@ def extract_from_apk(z, label):
                     out.write(chunk)
             if base == "libunity.so":
                 has_unity = True
-        elif nm.startswith("assets/"):
+        elif nm.startswith("assets/") or (host_bin == "dex_host" and nm.startswith("res/raw/")):
             if nm.endswith(".mp4"):
                 os.makedirs(movies_dir, exist_ok=True)
                 dst = os.path.join(movies_dir, os.path.basename(nm))
@@ -212,6 +269,18 @@ def extract_from_apk(z, label):
                     chunk = src.read(1 << 20)
                     if not chunk: break
                     out.write(chunk)
+    if host_bin == "dex_host" and "resources.arsc" in z.namelist():
+        try:
+            rmap = parse_arsc_raw_index(z.read("resources.arsc"))
+            if rmap:
+                idx_path = os.path.join(assets_root, "res", "raw_index.txt")
+                os.makedirs(os.path.dirname(idx_path), exist_ok=True)
+                with open(idx_path, "w") as f:
+                    for rid, val in sorted(rmap.items()):
+                        f.write(f"{rid:08x}={val}\n")
+                print(f"  [{label}] indexed {len(rmap)} res/raw entries")
+        except Exception as e:
+            print(f"  [{label}] warn: resources.arsc parse skipped: {e}")
     return has_unity
 
 def stage_stripped_apk(zin, dst_path):
@@ -246,7 +315,93 @@ with zipfile.ZipFile(pkg_path, "r") as z:
             stage_stripped_apk(z, os.path.join(app_dir, "app.apk"))
 PY
 
-echo "=== [5/6] Compiling guest Bionic shims inside unkernel (host=$HOST_BIN) ==="
+echo "=== [5/6] Compiling guest shims inside unkernel (host=$HOST_BIN) ==="
+if [ "$HOST_BIN" = "dex_host" ]; then
+  mkdir -p "$BUILD_ROOT/tools" "$WORK_DIR/jvm/lib"
+  D2J_ZIP="$BUILD_ROOT/tools/dex-tools-v2.4.zip"
+  if [ ! -f "$D2J_ZIP" ]; then
+    echo "  Downloading dex2jar (dex-tools-v2.4.zip)..."
+    curl -fsSL -o "$D2J_ZIP" "https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip"
+  fi
+  cp "$D2J_ZIP" "$WORK_DIR/_dex-tools.zip"
+  rm -rf "$WORK_DIR/_stubs"
+  if [ -d "$PROFILE_DIR/stubs" ]; then
+    cp -R "$PROFILE_DIR/stubs" "$WORK_DIR/_stubs"
+  fi
+  APK_CACHE_ARG=""
+  USE_NET=1
+  SAVE_JVM_CACHE=0
+  if [ -d "$BUILD_ROOT/apkcache-jvm" ] && ls "$BUILD_ROOT/apkcache-jvm/"*.apk >/dev/null 2>&1; then
+    rm -rf "$WORK_DIR/apkcache-jvm" && mkdir -p "$WORK_DIR/apkcache-jvm"
+    cp "$BUILD_ROOT/apkcache-jvm/"*.apk "$WORK_DIR/apkcache-jvm/"
+    find "$WORK_DIR/apkcache-jvm" -name '._*' -delete
+    APK_CACHE_ARG="apk add --no-network --allow-untrusted /mnt/work/apkcache-jvm/*.apk >/dev/null"
+    USE_NET=0
+  else
+    rm -rf "$WORK_DIR/apkcache-jvm" && mkdir -p "$WORK_DIR/apkcache-jvm"
+    APK_CACHE_ARG="echo https://dl-cdn.alpinelinux.org/alpine/v3.24/community >> /etc/apk/repositories && apk update >/dev/null && apk fetch --recursive -o /mnt/work/apkcache-jvm gcc musl-dev binutils openjdk8 libpng-dev libvorbis-dev libogg-dev >/dev/null && apk add --no-network --allow-untrusted /mnt/work/apkcache-jvm/*.apk >/dev/null"
+    SAVE_JVM_CACHE=1
+  fi
+  DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" TIMEOUT_MS=420000 node "$ROOT/scripts/run_guest.mjs" "
+    set -e
+    $APK_CACHE_ARG
+    # Ensure musl-dev headers if offline cache only had gcc/openjdk8
+    if [ ! -f /usr/include/stdio.h ]; then
+      echo 'ERROR: musl-dev headers missing' >&2; exit 1
+    fi
+    JNI_INC='-I/usr/lib/jvm/java-1.8-openjdk/include -I/usr/lib/jvm/java-1.8-openjdk/include/linux'
+    gcc -O2 -fPIC -shared -Wl,-soname,libGLESv2.so -o /mnt/work/app/lib/libGLESv2.so /mnt/guest/libGLESv2.c
+    gcc -O2 -fPIC -shared \$JNI_INC -Wl,-soname,libandengine.so -o /mnt/work/app/lib/libandengine.so /mnt/guest/libandengine.c -L/mnt/work/app/lib -lGLESv2
+    gcc -O2 -fPIC -shared \$JNI_INC -Wl,-soname,libunapk_java.so -o /mnt/work/app/lib/libunapk_java.so /mnt/guest/libunapk_java.c -L/mnt/work/app/lib -lGLESv2 -lpng -lvorbisfile -lvorbis -logg -lm -lpthread
+    # Compile generic Android Java shim
+    rm -rf /tmp/shim_cls && mkdir -p /tmp/shim_cls
+    find /mnt/guest/java_shim -name '*.java' ! -name '._*' > /tmp/shim_srcs.txt
+    javac -source 1.8 -target 1.8 -d /tmp/shim_cls @/tmp/shim_srcs.txt
+    jar cf /mnt/work/app/android-shim.jar -C /tmp/shim_cls .
+    # Compile optional profile-specific stubs (e.g. offline Ad/GMS no-ops)
+    rm -f /mnt/work/app/profile-stubs.jar
+    if [ -d /mnt/work/_stubs ]; then
+      rm -rf /tmp/stub_cls && mkdir -p /tmp/stub_cls
+      find /mnt/work/_stubs -name '*.java' ! -name '._*' > /tmp/stub_srcs.txt
+      if [ -s /tmp/stub_srcs.txt ]; then
+        javac -source 1.8 -target 1.8 -cp /mnt/work/app/android-shim.jar -d /tmp/stub_cls @/tmp/stub_srcs.txt
+        jar cf /mnt/work/app/profile-stubs.jar -C /tmp/stub_cls .
+      fi
+    fi
+    # Convert unmodified APK classes.dex -> classes.jar via dex2jar
+    rm -rf /tmp/d2j && mkdir -p /tmp/d2j
+    unzip -q /mnt/work/_dex-tools.zip -d /tmp/d2j
+    D2J=\$(find /tmp/d2j -name 'd2j-dex2jar.sh' | head -n 1)
+    chmod +x \"\$D2J\" \"\$(dirname \"\$D2J\")\"/d2j_invoke.sh
+    sh \"\$D2J\" -f -o /mnt/work/app/classes.jar /mnt/work/app/source.apk
+    rm -f /mnt/work/app/source.apk /mnt/work/_dex-tools.zip
+    # Stage minimal JRE + native runtime libs into /mnt/work/jvm
+    rm -rf /mnt/work/jvm && mkdir -p /mnt/work/jvm/lib
+    cp -a /usr/lib/jvm/java-1.8-openjdk/jre /mnt/work/jvm/jre
+    rm -rf /mnt/work/jvm/jre/man /mnt/work/jvm/jre/lib/charsets.jar \
+      /mnt/work/jvm/jre/lib/ext/nashorn.jar /mnt/work/jvm/jre/lib/ext/cldrdata.jar \
+      /mnt/work/jvm/jre/lib/ext/localedata.jar /mnt/work/jvm/jre/lib/jfr.jar \
+      /mnt/work/jvm/jre/lib/jfr /mnt/work/jvm/jre/lib/cmm /mnt/work/jvm/jre/lib/images \
+      /mnt/work/jvm/jre/lib/aarch64/libawt_xawt.so /mnt/work/jvm/jre/lib/aarch64/libfontmanager.so \
+      /mnt/work/jvm/jre/lib/aarch64/libsplashscreen.so /mnt/work/jvm/jre/lib/aarch64/libmlib_image.so \
+      /mnt/work/jvm/jre/bin/jjs /mnt/work/jvm/jre/bin/rmid /mnt/work/jvm/jre/bin/rmiregistry \
+      /mnt/work/jvm/jre/bin/orbd /mnt/work/jvm/jre/bin/tnameserv /mnt/work/jvm/jre/bin/servertool \
+      /mnt/work/jvm/jre/bin/policytool /mnt/work/jvm/jre/bin/pack200 /mnt/work/jvm/jre/bin/unpack200
+    for pat in 'libz.so*' 'libpng16.so*' 'libvorbisfile.so*' 'libvorbis.so*' 'libogg.so*' 'libgcc_s.so*' 'libstdc++.so*' 'libffi.so*'; do
+      for f in /usr/lib/\$pat /lib/\$pat; do
+        [ -e \"\$f\" ] && cp -a \"\$f\" /mnt/work/jvm/lib/ || true
+      done
+    done
+    ls -lh /mnt/work/app/lib/lib*.so /mnt/work/app/*.jar
+    du -sh /mnt/work/jvm
+  "
+  if [ "$SAVE_JVM_CACHE" = "1" ] && ls "$WORK_DIR/apkcache-jvm/"*.apk >/dev/null 2>&1; then
+    mkdir -p "$BUILD_ROOT/apkcache-jvm"
+    cp "$WORK_DIR/apkcache-jvm/"*.apk "$BUILD_ROOT/apkcache-jvm/"
+    find "$BUILD_ROOT/apkcache-jvm" -name '._*' -delete
+  fi
+  rm -rf "$WORK_DIR/_stubs" "$WORK_DIR/apkcache" "$WORK_DIR/apkcache-jvm"
+else
 APK_CACHE_ARG=""
 if [ -d "$BUILD_ROOT/apkcache" ] && ls "$BUILD_ROOT/apkcache/"*.apk >/dev/null 2>&1; then
   mkdir -p "$WORK_DIR/apkcache"
@@ -279,12 +434,17 @@ DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/r
   $HOST_BUILD_CMD
   ls -lh /mnt/work/android/bin/$HOST_BIN /mnt/work/android/lib64/lib*.so
 "
+fi
 
 echo "=== [6/6] Packing read-only work.erofs ==="
 STAGE="$WORK_DIR/_stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-cp -R "$WORK_DIR/android" "$WORK_DIR/app" "$STAGE/"
+if [ "$HOST_BIN" = "dex_host" ]; then
+  cp -R "$WORK_DIR/jvm" "$WORK_DIR/app" "$STAGE/"
+else
+  cp -R "$WORK_DIR/android" "$WORK_DIR/app" "$STAGE/"
+fi
 rm -f "$STAGE/android/lib64/libc.so.orig"
 
 if [ -n "$CA_DER" ] && [ -f "$CA_DER" ]; then

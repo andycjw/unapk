@@ -1,20 +1,23 @@
 # unapk
 
-Run unmodified **ARM64 Unity & native Android APKs/XAPKs** directly in Chrome — no Android VM, no cloud streaming, no game binary patches.
+Run unmodified **ARM64 Unity, native NDK, and Java/GLES2 Android APKs/XAPKs** directly in Chrome — no Android VM, no cloud streaming, no game binary patches.
 
-`unapk` layers a thin Android Bionic/JNI/GLES/OpenSL ES compatibility runtime on top of [**unkernel**](https://github.com/pithings/unkernel) (real ARM64 Linux 7.3.4 in WebAssembly + `kwemu` dynamic JIT). Graphics (OpenGL ES 1.1, 2.0, and 3.0) stream to WebGL2, audio streams to the Web Audio API, multi-touch/keyboard/dialogs/video overlays stream over `AF_VSOCK`, and `/data` saves persist across reloads in browser IndexedDB.
+`unapk` layers a thin Android compatibility runtime (Bionic/JNI/GLES/OpenSL ES for native apps, or Alpine OpenJDK 8 + `android.*` JNI shims for Java/DEX games) on top of [**unkernel**](https://github.com/pithings/unkernel) (real ARM64 Linux 7.3.4 in WebAssembly + `kwemu` dynamic JIT). Graphics (OpenGL ES 1.1, 2.0, and 3.0) stream to WebGL2, audio streams to the Web Audio API, multi-touch/keyboard/dialogs/video overlays stream over `AF_VSOCK`, and `/data` saves persist across reloads in browser IndexedDB.
 
 ### Verified Targets
 
-- **Terra Battle 5.5.7 (`profiles/terra-battle`, Unity IL2CPP):** unmodified `libunity.so` + `libil2cpp.so` running at locked **60 fps** (~120–159 fps uncapped) in Chrome & mobile browsers against [**reTB**](https://codeberg.org/WkmKsk/reTB), with full WebGL2 rendering, 48 kHz OpenSL ES BGM/SFX, persistent saves, sandboxed UniWebView notices, and playable combat.
+- **Terra Battle 5.5.7 (`profiles/terra-battle`, Unity IL2CPP):** unmodified `libunity.so` + `libil2cpp.so` running at locked **60 fps** (~120–166 fps uncapped) in Chrome & mobile browsers against [**reTB**](https://codeberg.org/WkmKsk/reTB), with full WebGL2 rendering, 48 kHz OpenSL ES BGM/SFX, persistent saves, sandboxed UniWebView notices, and playable combat.
 - **Sonic CD Classic 4.0.0 (`profiles/sonic-cd`, non-Unity Retro Engine C++ NDK):** unmodified `libRetroEngineJNI.so` (GLES 1.1 + `Data.rsdk.xmf`, `.xapk` split bundle) booting in **~0.7s** to locked **60 fps** with 44.1 kHz OpenSL ES stereo audio, multi-touch + keyboard controls, native HTML5 `<video>` cutscene playback, and **no backend required**.
+- **Flappy Bird 1.3 (`profiles/flappy-bird`, Java/DEX AndEngine GLES2):** unmodified `classes.dex` + `atlas.png` + `res/raw/atlas.txt` + OGG SFX booting in **~1.0s** to locked **60 fps** with 44.1 kHz stereo `SoundPool` audio, touch + Space/Up controls, persistent high-score saves, and **no Android `system.img` or backend required**.
 
 ---
 
 ## Scope (What Works Today)
 
-- **Works:** Unmodified ARM64 (`arm64-v8a`) **Unity** (IL2CPP / Mono) and **native NDK** APKs/XAPKs whose logic lives in `.so` libraries and uses OpenGL ES 1.1/2/3, OpenSL ES, `AAssetManager`, and standard engine JNI bridges.
-- **Not yet supported:** 32-bit-only (`armeabi-v7a`) APKs and Java/Kotlin Android apps that execute `classes.dex` UI (`View` / Compose) — `unapk` runs on 64-bit `unkernel` and uses thin C engine hosts (`unity_host`, `retro_host`) rather than booting AOSP `libart.so`.
+- **Works:**
+  - Unmodified ARM64 (`arm64-v8a`) **Unity** (IL2CPP / Mono) and **Retro Engine (RSDK)** native APKs/XAPKs (`unity_host`, `retro_host`).
+  - Classic **Java/DEX GLES2 / AndEngine** APKs (`dex_host`) that run on `GLSurfaceView` + `GLES20` + `BitmapFactory` + `SoundPool` + `SharedPreferences` (converted via `dex2jar` at build time and executed on a bundled Alpine ARM64 OpenJDK 8 JRE).
+- **Not yet supported:** Closed-source 32-bit-only (`armeabi-v7a`) native `.so` libraries, native engines without a host yet (e.g. `NativeActivity`, SDL2, libGDX, Cocos2d-x, Godot, Unreal), and Android UI-toolkit apps (`View` / XML layouts / Compose) that require the full AOSP framework.
 
 ---
 
@@ -23,9 +26,12 @@ Run unmodified **ARM64 Unity & native Android APKs/XAPKs** directly in Chrome �
 ```text
 unapk/
 ├── package.json                      # npm dependency: unkernel (prebuilt wasm + JS)
-├── guest/                            # generic ARM64 Bionic Android/engine C shims
+├── guest/                            # generic ARM64 Android/engine shims (Bionic C & musl JNI/Java)
 │   ├── unity_host.c                  # Unity JNI lifecycle host, UWR, SharedPrefs, UniWebView, input
 │   ├── retro_host.c                  # Retro Engine (RSDK) JNI host, multi-touch, keyboard, video trigger
+│   ├── libunapk_java.c               # Generic Java/DEX JNI bridge (GLES20, libpng, SoundPool OGG mixer, input)
+│   ├── libandengine.c                # Open-source AndEngine JNI helpers (BufferUtils, GLES20Fix)
+│   ├── java_shim/                    # Minimal pure-Java android.* / khronos.* shim + UnapkDexMain runner
 │   ├── libGLESv2.c                   # OpenGL ES 2/3 → AF_VSOCK:5000 binary command serializer
 │   ├── libGLESv1_CM.c                # Generic OpenGL ES 1.1 fixed-function → libGLESv2.so shim
 │   ├── libEGL.c                      # EGL 1.4 shim
@@ -38,9 +44,9 @@ unapk/
 │   ├── sw.js                         # Service Worker persistent Cache API for wasm/erofs Range chunks
 │   └── server.mjs                    # COOP/COEP HTTP/Range server + WS-to-TCP + /raw UWR relay + allowlisted /wv proxy
 ├── scripts/
-│   ├── run_guest.mjs                 # Node unkernel runner (Bionic extract + Alpine gcc compile)
+│   ├── run_guest.mjs                 # Node unkernel runner (Bionic extract + Alpine gcc/javac compile)
 │   ├── patch_bionic_tbi.py           # 24-insn Android 13/14/15 Scudo TBI pointer-tag patcher
-│   ├── setup.sh                      # One-command APK/XAPK extract, shim build & EROFS image packer
+│   ├── setup.sh                      # One-command APK/XAPK extract, shim/dex2jar build & EROFS packer
 │   ├── start.sh                      # Launches profile backend (if any) + web/server.mjs
 │   └── ci_check.mjs                  # Automated syntax, /wv security, boot, audio, and uncapped FPS check
 ├── profiles/
@@ -49,9 +55,12 @@ unapk/
 │   │   ├── reTB/                     # Git submodule → https://codeberg.org/WkmKsk/reTB
 │   │   ├── prepare_ca.sh             # Generates/exports reTB local CA cert for guest Mono TLS
 │   │   └── start_backend.sh          # Starts reTB HTTP (:8080) + TLS (:9443)
-│   └── sonic-cd/                     # Non-Unity Retro Engine offline profile (GLES 1.1 + XAPK)
-│       └── profile.json              # Landscape 854x480, hostBin: "retro_host"
-└── build/                            # gitignored (alpine.erofs, <profile>/work.erofs, movies/)
+│   ├── sonic-cd/                     # Non-Unity Retro Engine offline profile (GLES 1.1 + XAPK)
+│   │   └── profile.json              # Landscape 854x480, hostBin: "retro_host"
+│   └── flappy-bird/                  # Java/DEX AndEngine offline profile (GLES 2.0 + OGG SoundPool)
+│       ├── profile.json              # Portrait 576x1024, hostBin: "dex_host", mainActivity
+│       └── stubs/                    # Offline no-op stubs for legacy AdMob / Play Games classes
+└── build/                            # gitignored (alpine.erofs, apkcache*, tools/, <profile>/work.erofs)
 ```
 
 ---
@@ -63,13 +72,13 @@ unapk/
 │ Browser (COOP/COEP + SharedArrayBuffer)                                   │
 │  web/index.html                                                           │
 │   ├── WebGL2 <canvas>      ◄──── AF_VSOCK:5000 ──── libGLESv1_CM/v2 + EGL │
-│   ├── Web Audio API        ◄──── AF_VSOCK:5003 ──── libOpenSLES.so        │
-│   ├── Touch/KB/WV/<video>  ◄───► AF_VSOCK:5002 ───► unity_host/retro_host │
-│   ├── WS /tcp/<port>       ◄───► AF_VSOCK:5001 ───► libnet_vsock.so       │
-│   └── IndexedDB ext4 (/data) ◄── virtio-blk ──────► unkernel.wasm         │
-│                                      └─ Linux 7.3.4 + kwemu JIT           │
-│                                         └─ Bionic linker64 + <hostBin>    │
-│                                            └─ app lib/arm64-v8a/*.so      │
+│   ├── Web Audio API        ◄──── AF_VSOCK:5003 ──── libOpenSLES / SoundPool│
+│   ├── Touch/KB/WV/<video>  ◄───► AF_VSOCK:5002 ───► unity/retro/dex host   │
+│   ├── WS /tcp/<port>       ◄───► AF_VSOCK:5001 ───► libnet_vsock.so        │
+│   └── IndexedDB ext4 (/data) ◄── virtio-blk ──────► unkernel.wasm          │
+│                                      └─ Linux 7.3.4 + kwemu JIT            │
+│                                         ├─ Bionic linker64 + unity/retro   │
+│                                         └─ Alpine OpenJDK 8 + dex_host     │
 └───────────────────────────────┬───────────────────────────────────────────┘
                                 │ HTTP / Range / WebSocket /tcp/{80,443,9500}
 ┌───────────────────────────────▼───────────────────────────────────────────┐
@@ -88,7 +97,7 @@ unapk/
 1. **Node.js ≥ 24** (`node -v`)
 2. **Python 3** (for APK/XAPK extraction, `patch_bionic_tbi.py`, and `reTB`)
 3. **`unzip` & `openssl`** (standard on macOS / Linux)
-4. **Android ARM64 Bionic Runtime (`system.img`)** — see [Android Bionic Runtime Requirement](#android-bionic-runtime-requirement) below.
+4. **Android ARM64 Bionic Runtime (`system.img`)** — required for Bionic native profiles (`unity_host`, `retro_host`); **not needed** for `dex_host` profiles like Flappy Bird. See [Android Bionic Runtime Requirement](#android-bionic-runtime-requirement) below.
 5. **Your own copy of the APK / XAPK** (never committed to git — `apk/`, `*.apk`, `*.xapk`, `*.obb` are gitignored).
 6. **For Terra Battle (`reTB`) only:** place your `gdresources` asset folder at `profiles/terra-battle/reTB/gdresources` (or symlink it; ignored by git).
 
@@ -150,6 +159,13 @@ Open **`http://localhost:5299/`** in Chrome and click the canvas once to unlock 
 ```
 Open **`http://localhost:5299/`** in Chrome. Play with touch/multi-touch or desktop keyboard (**Arrow keys** + **Space / Z / X / C / Enter**, **Esc / Backspace** for Back).
 
+### 2C. Flappy Bird 1.3 (Java/DEX AndEngine, offline APK — no Android `system.img` needed)
+```sh
+./scripts/setup.sh flappy-bird "/path/to/Flappy Bird 1.3.apk"
+./scripts/start.sh flappy-bird
+```
+Open **`http://localhost:5299/`** in Chrome. Tap/click or press **Space** / **Up Arrow** to flap. High scores persist in browser IndexedDB.
+
 ### Common `setup.sh` Flags & `start.sh` Env Vars
 - `--android-sysimg /path/to/system.img` — explicit Android ARM64 system image
 - `--bionic-dir /path/to/android` — reuse already-extracted `bin/linker64` + `lib64/*.so`
@@ -181,6 +197,6 @@ node scripts/ci_check.mjs --skip-browser   # fast ~1s static syntax + /wv SSRF/s
 
 ## Adding Another APK Profile
 
-1. Create `profiles/<game-id>/profile.json` with `package`, `version`, `width`, `height`, `saveDbName`, optional `hostBin` (`"unity_host"` default, or `"retro_host"`), and optional `hosts`/`portMap`.
-2. Optionally add `profiles/<game-id>/start_backend.sh` if the game requires a local server.
+1. Create `profiles/<game-id>/profile.json` with `package`, `version`, `width`, `height`, `saveDbName`, optional `hostBin` (`"unity_host"` default, `"retro_host"`, or `"dex_host"` + `mainActivity`), and optional `hosts`/`portMap`.
+2. For `dex_host` profiles, optionally add `profiles/<game-id>/stubs/` for offline no-op stubs (e.g. legacy ad/Play Services SDKs). For online games, optionally add `profiles/<game-id>/start_backend.sh`.
 3. Run `./scripts/setup.sh <game-id> /path/to/game.apk` (or `.xapk`) and `./scripts/start.sh <game-id>`.

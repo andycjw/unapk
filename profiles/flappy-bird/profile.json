@@ -1,0 +1,14 @@
+{
+  "id": "flappy-bird",
+  "name": "Flappy Bird 1.3",
+  "package": "com.dotgears.flappybird",
+  "version": "1.3",
+  "versionCode": 4,
+  "width": 576,
+  "height": 1024,
+  "memoryMiB": 512,
+  "saveDbName": "unapk-flappy-bird-v1",
+  "saveSizeMiB": 16,
+  "hostBin": "dex_host",
+  "mainActivity": "com.dotgears.GameActivity"
+}

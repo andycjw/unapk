@@ -1557,6 +1557,7 @@ try {
     `UNAPK_W=${dispW}`,
     `UNAPK_H=${dispH}`,
     `UNAPK_FPS=${Number.isFinite(targetFps) ? targetFps : 60}`,
+    `UNAPK_SPIN_MS=${isMobileDevice ? 0 : 2.5}`,
     audioRate ? `UNAPK_ARATE=${audioRate}` : "",
     profile.guestEnv || "",
     extraEnv || "",

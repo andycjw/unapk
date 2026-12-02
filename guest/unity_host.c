@@ -161,9 +161,22 @@ static double now_ms(void) {
 /* unkernel: a relative nanosleep/usleep costs ~800us/call while
    clock_nanosleep(TIMER_ABSTIME) costs ~1us — use it for all paced waits. */
 static void sleep_abs_ms(double deadline_ms) {
-    double sec = deadline_ms / 1000.0;
-    struct timespec ts = { (long)sec, (long)((sec - (long)sec) * 1000000000.0) };
+    if (deadline_ms <= 0.0) return;
+    uint64_t ns = (uint64_t)(deadline_ms * 1000000.0);
+    struct timespec ts = { (long)(ns / 1000000000ULL), (long)(ns % 1000000000ULL) };
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0 && now_ms() < deadline_ms) {}
+}
+
+static double parse_nonneg_double(const char *s) {
+    if (!s || !*s) return -1.0;
+    double v = 0.0, frac = 0.0, div = 1.0;
+    int seen = 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10.0 + (*s++ - '0'); seen = 1; }
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9') { frac = frac * 10.0 + (*s++ - '0'); div *= 10.0; seen = 1; }
+    }
+    return seen ? (v + frac / div) : -1.0;
 }
 
 static void mkdirs_p(const char *path) {
@@ -1588,7 +1601,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
                         char *eh = malloc(nr * 2 + 1);
                         if (eh) {
                             json_escape_str(html, eh, nr * 2 + 1);
-                            char en[160], eb[800];
+                            char en[260], eb[2048];
                             json_escape_str(w->name, en, sizeof(en));
                             json_escape_str(w->url, eb, sizeof(eb));
                             input_send_json("{\"t\":\"wv\",\"op\":\"html\",\"name\":\"%s\",\"html\":\"%s\",\"base\":\"%s\"}",
@@ -1602,7 +1615,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
                     free(html);
                 }
             }
-            char en[160], eu[800];
+            char en[260], eu[2048];
             json_escape_str(w->name, en, sizeof(en));
             json_escape_str(w->url, eu, sizeof(eu));
             input_send_json("{\"t\":\"wv\",\"op\":\"load\",\"name\":\"%s\",\"url\":\"%s\"}", en, eu);
@@ -1616,7 +1629,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             char *eh = malloc(hl * 2 + 1);
             if (eh) {
                 json_escape_str(html, eh, hl * 2 + 1);
-                char en[160], eb[800];
+                char en[260], eb[2048];
                 json_escape_str(w->name, en, sizeof(en));
                 json_escape_str(w->url, eb, sizeof(eb));
                 input_send_json("{\"t\":\"wv\",\"op\":\"html\",\"name\":\"%s\",\"html\":\"%s\",\"base\":\"%s\"}", en, eh, eb);
@@ -1673,12 +1686,17 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         if ((strcmp(name, "evaluateJavaScript") == 0 || strcmp(name, "addJavaScript") == 0) && nargs >= 2) {
             const char *js = wv_str_arg(args[1].l);
             const char *ident = (nargs >= 3) ? wv_str_arg(args[2].l) : "";
-            char en[160], ej[700], ei[80];
-            json_escape_str(w->name, en, sizeof(en));
-            json_escape_str(js, ej, sizeof(ej));
-            json_escape_str(ident, ei, sizeof(ei));
-            input_send_json("{\"t\":\"wv\",\"op\":\"%s\",\"name\":\"%s\",\"id\":\"%s\",\"js\":\"%s\"}",
-                            name[0] == 'e' ? "eval" : "addjs", en, ei, ej);
+            size_t jl = strlen(js);
+            char *ej = malloc(jl * 2 + 1);
+            if (ej) {
+                char en[260], ei[256];
+                json_escape_str(w->name, en, sizeof(en));
+                json_escape_str(js, ej, jl * 2 + 1);
+                json_escape_str(ident, ei, sizeof(ei));
+                input_send_json("{\"t\":\"wv\",\"op\":\"%s\",\"name\":\"%s\",\"id\":\"%s\",\"js\":\"%s\"}",
+                                name[0] == 'e' ? "eval" : "addjs", en, ei, ej);
+                free(ej);
+            }
             return res;
         }
         if (strcmp(name, "setWebViewAlpha") == 0 && nargs >= 2) {
@@ -3126,6 +3144,9 @@ static int g_main_cpu = -1;
  * period, lag between the looper's vsync post and the next render entry). */
 static volatile double g_vs_post_ms = 0.0;
 static int g_framedbg = 0;
+/* Tail spin window (ms) after clock_nanosleep to absorb unkernel timer
+ * overshoot (~2-3ms). Set UNAPK_SPIN_MS=0 on mobile to save battery/CPU. */
+static double g_pace_spin_ms = 2.5;
 static int pin_to_allowed_nth(int n) {
     unsigned long m = 0;
     if (sched_getaffinity(0, sizeof(m), &m) != 0 || !m) return -1;
@@ -3135,7 +3156,7 @@ static int pin_to_allowed_nth(int n) {
         if (++seen == n) {
             unsigned long one = 1UL << i;
             sched_setaffinity(0, sizeof(one), &one);
-            g_wide_mask = m;
+            if (!g_wide_mask) g_wide_mask = m;
             return i;
         }
     }
@@ -3203,8 +3224,13 @@ static void *looper_thread_fn(void *arg) {
             else next_vsync_ms += period;
             if (next_vsync_ms > now) {
                 /* same wake-overshoot fix as the frame pacer: sleep early, spin the rest */
-                if (next_vsync_ms - now > 2.5) sleep_abs_ms(next_vsync_ms - 2.5);
-                while (now_ms() < next_vsync_ms) {}
+                double spin = g_pace_spin_ms;
+                if (spin > 0.0) {
+                    if (next_vsync_ms - now > spin) sleep_abs_ms(next_vsync_ms - spin);
+                    while (now_ms() < next_vsync_ms) {}
+                } else {
+                    sleep_abs_ms(next_vsync_ms);
+                }
             }
             while (g_paused) { usleep(50000); next_vsync_ms = 0.0; }
         }
@@ -3515,6 +3541,11 @@ int main(int argc, char **argv, char **envp) {
     const char *uidiag_env = getenv("UNAPK_UIDIAG");
     int enable_uidiag = (uidiag_env && uidiag_env[0] == '1');
     { const char *fd = getenv("UNAPK_FRAMEDBG"); g_framedbg = (fd && fd[0] == '1'); }
+    {
+        const char *se = getenv("UNAPK_SPIN_MS");
+        double sv = parse_nonneg_double(se);
+        if (sv >= 0.0) g_pace_spin_ms = (sv > 5.0) ? 5.0 : sv;
+    }
     const char *nf_env = getenv("NFRAMES");
     if (!nf_env) nf_env = getenv("UNAPK_FRAMES");
     int nframes = nf_env ? (int)strtol(nf_env, NULL, 10) : 60;
@@ -3659,9 +3690,16 @@ int main(int argc, char **argv, char **envp) {
             }
         }
         /* Deliver queued UniWebView events fired from inside dispatch */
-        while (wv_ev_head != wv_ev_tail) {
-            char *mmsg = wv_ev_q[wv_ev_head];
-            wv_ev_head = (wv_ev_head + 1) % WV_EV_CAP;
+        for (;;) {
+            char mmsg[1024];
+            lock();
+            int has = (wv_ev_head != wv_ev_tail);
+            if (has) {
+                memcpy(mmsg, wv_ev_q[wv_ev_head], sizeof(mmsg));
+                wv_ev_head = (wv_ev_head + 1) % WV_EV_CAP;
+            }
+            unlock();
+            if (!has) break;
             wv_deliver(mmsg);
         }
         if (g_paused) {
@@ -3749,11 +3787,17 @@ int main(int argc, char **argv, char **envp) {
             if (g_target_fps > 0 && budget < 7.0) budget = 7.0;
             if (fms < budget) {
                 /* clock_nanosleep(ABSTIME) overshoots its deadline ~2-3ms under
-                 * unkernel — sleep early, then spin the remainder so the frame
-                 * period lands on target. */
+                 * unkernel — on desktop sleep early and spin the remainder so the
+                 * frame period lands on target; on mobile UNAPK_SPIN_MS=0 sleeps
+                 * without burning CPU/battery. */
                 double target = ft0 + budget;
-                if (fms < budget - 2.5) sleep_abs_ms(target - 2.5);
-                while (now_ms() < target) {}
+                double spin = g_pace_spin_ms;
+                if (spin > 0.0) {
+                    if (fms < budget - spin) sleep_abs_ms(target - spin);
+                    while (now_ms() < target) {}
+                } else {
+                    sleep_abs_ms(target);
+                }
             }
         } else if (nframes > 0) {
             usleep(1000);

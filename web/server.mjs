@@ -54,6 +54,7 @@ const MIME = {
   ".json": "application/json",
   ".css": "text/css",
   ".png": "image/png",
+  ".mp4": "video/mp4",
   ".erofs": "application/octet-stream",
   ".img": "application/octet-stream",
 };

@@ -1,0 +1,13 @@
+{
+  "id": "sonic-cd",
+  "name": "Sonic CD Classic",
+  "package": "com.sega.soniccd.classic",
+  "version": "4.0.0",
+  "versionCode": 132,
+  "width": 854,
+  "height": 480,
+  "memoryMiB": 768,
+  "saveDbName": "unapk-sonic-cd-v1",
+  "saveSizeMiB": 32,
+  "hostBin": "retro_host"
+}

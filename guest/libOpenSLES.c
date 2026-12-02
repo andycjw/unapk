@@ -71,13 +71,16 @@ static const SLInterfaceID_ IID_PLAY_DATA   = { 3 };
 static const SLInterfaceID_ IID_BQ_DATA     = { 4 };
 static const SLInterfaceID_ IID_CFG_DATA    = { 5 };
 static const SLInterfaceID_ IID_REC_DATA    = { 6 };
+static const SLInterfaceID_ IID_VOL_DATA    = { 7 };
 
 const SLInterfaceID SL_IID_OBJECT                  = &IID_OBJ_DATA;
 const SLInterfaceID SL_IID_ENGINE                  = &IID_ENG_DATA;
 const SLInterfaceID SL_IID_PLAY                    = &IID_PLAY_DATA;
 const SLInterfaceID SL_IID_ANDROIDSIMPLEBUFFERQUEUE = &IID_BQ_DATA;
+const SLInterfaceID SL_IID_BUFFERQUEUE             = &IID_BQ_DATA;
 const SLInterfaceID SL_IID_ANDROIDCONFIGURATION    = &IID_CFG_DATA;
 const SLInterfaceID SL_IID_RECORD                  = &IID_REC_DATA;
+const SLInterfaceID SL_IID_VOLUME                  = &IID_VOL_DATA;
 
 typedef const struct SLObjectItf_ * const *SLObjectItf;
 typedef const struct SLEngineItf_ * const *SLEngineItf;
@@ -536,6 +539,33 @@ static const struct SLPlayItf_ g_play_vt = {
     play_SetPositionUpdatePeriod, play_GetPositionUpdatePeriod
 };
 
+/* ---- SLVolumeItf (stub) ---- */
+static SLresult vol_SetLevel(void *s, SLint16 lv) { (void)s; (void)lv; return SL_RESULT_SUCCESS; }
+static SLresult vol_GetLevel(void *s, SLint16 *lv) { (void)s; if (lv) *lv = 0; return SL_RESULT_SUCCESS; }
+static SLresult vol_GetMax(void *s, SLint16 *lv) { (void)s; if (lv) *lv = 0; return SL_RESULT_SUCCESS; }
+static SLresult vol_SetMute(void *s, SLboolean m) { (void)s; (void)m; return SL_RESULT_SUCCESS; }
+static SLresult vol_GetMute(void *s, SLboolean *m) { (void)s; if (m) *m = 0; return SL_RESULT_SUCCESS; }
+static SLresult vol_EnStereo(void *s, SLboolean e) { (void)s; (void)e; return SL_RESULT_SUCCESS; }
+static SLresult vol_IsStereo(void *s, SLboolean *e) { (void)s; if (e) *e = 0; return SL_RESULT_SUCCESS; }
+static SLresult vol_SetStereo(void *s, SLint16 p) { (void)s; (void)p; return SL_RESULT_SUCCESS; }
+static SLresult vol_GetStereo(void *s, SLint16 *p) { (void)s; if (p) *p = 0; return SL_RESULT_SUCCESS; }
+struct SLVolumeItf_ {
+    SLresult (*SetVolumeLevel)(void *, SLint16);
+    SLresult (*GetVolumeLevel)(void *, SLint16 *);
+    SLresult (*GetMaxVolumeLevel)(void *, SLint16 *);
+    SLresult (*SetMute)(void *, SLboolean);
+    SLresult (*GetMute)(void *, SLboolean *);
+    SLresult (*EnableStereoPosition)(void *, SLboolean);
+    SLresult (*IsEnabledStereoPosition)(void *, SLboolean *);
+    SLresult (*SetStereoPosition)(void *, SLint16);
+    SLresult (*GetStereoPosition)(void *, SLint16 *);
+};
+static const struct SLVolumeItf_ g_vol_vt = {
+    vol_SetLevel, vol_GetLevel, vol_GetMax, vol_SetMute, vol_GetMute,
+    vol_EnStereo, vol_IsStereo, vol_SetStereo, vol_GetStereo
+};
+static const struct SLVolumeItf_ * const g_vol_iface_ptr = &g_vol_vt;
+
 /* ---- Player SLObjectItf ---- */
 static SLresult pl_Realize(SLObjectItf self, SLboolean async) { (void)async; ((PlayerObj *)self)->obj_state = SL_OBJECT_STATE_REALIZED; return SL_RESULT_SUCCESS; }
 static SLresult pl_Resume(SLObjectItf self, SLboolean async) { (void)self; (void)async; return SL_RESULT_SUCCESS; }
@@ -546,6 +576,7 @@ static SLresult pl_GetInterface(SLObjectItf self, const SLInterfaceID iid, void 
     if (iid->id == IID_PLAY_DATA.id) { *(SLPlayItf *)pIface = (SLPlayItf)&pl->play_vt; return SL_RESULT_SUCCESS; }
     if (iid->id == IID_BQ_DATA.id)   { *(SLAndroidSimpleBufferQueueItf *)pIface = (SLAndroidSimpleBufferQueueItf)&pl->bq_vt; return SL_RESULT_SUCCESS; }
     if (iid->id == IID_CFG_DATA.id)  { *(SLAndroidConfigurationItf *)pIface = (SLAndroidConfigurationItf)&pl->cfg_vt; return SL_RESULT_SUCCESS; }
+    if (iid->id == IID_VOL_DATA.id)  { *(const struct SLVolumeItf_ * const **)pIface = &g_vol_iface_ptr; return SL_RESULT_SUCCESS; }
     if (iid->id == IID_OBJ_DATA.id)  { *(SLObjectItf *)pIface = self; return SL_RESULT_SUCCESS; }
     return SL_RESULT_FEATURE_UNSUPPORTED;
 }

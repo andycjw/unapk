@@ -1,6 +1,9 @@
 node_modules/
 build/
 *.apk
+*.xapk
+*.apks
+*.obb
 *.img
 *.img.new
 *.erofs

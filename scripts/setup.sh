@@ -159,36 +159,94 @@ else
   python3 "$ROOT/scripts/patch_bionic_tbi.py" "$WORK_DIR/android/lib64/libc.so.orig" "$WORK_DIR/android/lib64/libc.so"
 fi
 
-echo "=== [4/6] Extracting APK ($APK_PATH) ==="
-TMP_APK="$BUILD_DIR/_apk_extract"
-rm -rf "$TMP_APK"
-mkdir -p "$TMP_APK"
-unzip -q -o "$APK_PATH" "lib/arm64-v8a/*" "assets/*" -d "$TMP_APK"
-cp "$TMP_APK/lib/arm64-v8a/"*.so "$WORK_DIR/app/lib/"
-rm -rf "$WORK_DIR/app/apk_assets/assets"
-cp -R "$TMP_APK/assets" "$WORK_DIR/app/apk_assets/assets"
-# Avoid duplicating large Unity data files that libunity.so reads directly from app.apk
-rm -f "$WORK_DIR/app/apk_assets/assets/bin/Data/data.unity3d" \
-      "$WORK_DIR/app/apk_assets/assets/bin/Data/resources.resource" \
-      "$WORK_DIR/app/apk_assets/assets/bin/Data/Managed/Metadata/global-metadata.dat" \
-      "$WORK_DIR/app/apk_assets/assets/bin/Data/Managed"/SymbolMap-*
-rm -rf "$TMP_APK"
-# Strip already-extracted native libs and unused DEX from staged app.apk to shrink image
-python3 -c '
-import sys, zipfile
-src, dst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
-    for item in zin.infolist():
-        if item.filename.startswith("lib/") or item.filename.startswith("classes") and item.filename.endswith(".dex"):
-            continue
-        data = zin.read(item.filename)
-        zi = zipfile.ZipInfo(item.filename, item.date_time)
-        zi.compress_type = item.compress_type
-        zi.external_attr = item.external_attr
-        zout.writestr(zi, data)
-' "$APK_PATH" "$WORK_DIR/app/app.apk"
+echo "=== [4/6] Extracting APK/XAPK ($APK_PATH) ==="
+HOST_BIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("hostBin","unity_host"))' "$PROFILE_DIR/profile.json")"
+rm -rf "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets/assets" "$WORK_DIR/app/app.apk"
+mkdir -p "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets/assets"
 
-echo "=== [5/6] Compiling guest Bionic shims inside unkernel ==="
+python3 - "$APK_PATH" "$WORK_DIR/app" "$BUILD_DIR/movies" "$HOST_BIN" <<'PY'
+import io, os, sys, zipfile
+
+pkg_path, app_dir, movies_dir, host_bin = sys.argv[1:5]
+lib_dir = os.path.join(app_dir, "lib")
+assets_root = os.path.join(app_dir, "apk_assets")
+unity_skip = {
+    "assets/bin/Data/data.unity3d",
+    "assets/bin/Data/resources.resource",
+    "assets/bin/Data/Managed/Metadata/global-metadata.dat",
+}
+
+def extract_from_apk(z, label):
+    has_unity = False
+    for info in z.infolist():
+        nm = info.filename
+        if nm.endswith("/"):
+            continue
+        if nm.startswith("lib/arm64-v8a/") and nm.endswith(".so"):
+            base = os.path.basename(nm)
+            dst = os.path.join(lib_dir, base)
+            with z.open(info) as src, open(dst, "wb") as out:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk: break
+                    out.write(chunk)
+            if base == "libunity.so":
+                has_unity = True
+        elif nm.startswith("assets/"):
+            if nm.endswith(".mp4"):
+                os.makedirs(movies_dir, exist_ok=True)
+                dst = os.path.join(movies_dir, os.path.basename(nm))
+                with z.open(info) as src, open(dst, "wb") as out:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk: break
+                        out.write(chunk)
+                print(f"  [{label}] movie -> {dst}")
+                continue
+            if nm in unity_skip or nm.startswith("assets/bin/Data/Managed/SymbolMap-"):
+                continue
+            dst = os.path.join(assets_root, nm)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with z.open(info) as src, open(dst, "wb") as out:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk: break
+                    out.write(chunk)
+    return has_unity
+
+def stage_stripped_apk(zin, dst_path):
+    with zipfile.ZipFile(dst_path, "w") as zout:
+        for item in zin.infolist():
+            if item.filename.startswith("lib/") or (item.filename.startswith("classes") and item.filename.endswith(".dex")):
+                continue
+            data = zin.read(item.filename)
+            zi = zipfile.ZipInfo(item.filename, item.date_time)
+            zi.compress_type = item.compress_type
+            zi.external_attr = item.external_attr
+            zout.writestr(zi, data)
+
+with zipfile.ZipFile(pkg_path, "r") as z:
+    inner_apks = [n for n in z.namelist() if n.endswith(".apk") and "/" not in n]
+    if inner_apks:
+        print(f"  Detected split/XAPK bundle ({len(inner_apks)} inner APKs)")
+        base_apk = None
+        has_unity = False
+        for nm in inner_apks:
+            with zipfile.ZipFile(io.BytesIO(z.read(nm)), "r") as iz:
+                if extract_from_apk(iz, nm):
+                    has_unity = True
+                if not nm.startswith("config.") and nm != "packs.apk" and base_apk is None:
+                    base_apk = nm
+        if (host_bin == "unity_host" or has_unity) and base_apk:
+            with zipfile.ZipFile(io.BytesIO(z.read(base_apk)), "r") as iz:
+                stage_stripped_apk(iz, os.path.join(app_dir, "app.apk"))
+    else:
+        has_unity = extract_from_apk(z, os.path.basename(pkg_path))
+        if host_bin == "unity_host" or has_unity:
+            stage_stripped_apk(z, os.path.join(app_dir, "app.apk"))
+PY
+
+echo "=== [5/6] Compiling guest Bionic shims inside unkernel (host=$HOST_BIN) ==="
 APK_CACHE_ARG=""
 if [ -d "$BUILD_ROOT/apkcache" ] && ls "$BUILD_ROOT/apkcache/"*.apk >/dev/null 2>&1; then
   mkdir -p "$WORK_DIR/apkcache"
@@ -200,6 +258,13 @@ else
   USE_NET=1
 fi
 
+HOST_BUILD_CMD=""
+if [ "$HOST_BIN" = "retro_host" ]; then
+  HOST_BUILD_CMD='gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/retro_host /mnt/guest/retro_host.c -L/mnt/work/android/lib64 -lc -ldl -lm -lEGL'
+else
+  HOST_BUILD_CMD='gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/unity_host /mnt/guest/unity_host.c -L/mnt/work/android/lib64 -lc -ldl -lm -lGLESv2 -lEGL'
+fi
+
 DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/run_guest.mjs" "
   set -e
   $APK_CACHE_ARG
@@ -207,14 +272,12 @@ DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/r
   \$SHLIB -Wl,-soname,liblog.so       -o /mnt/work/android/lib64/liblog.so       /mnt/guest/liblog.c       -L/mnt/work/android/lib64 -lc
   \$SHLIB -Wl,-soname,libandroid.so   -o /mnt/work/android/lib64/libandroid.so   /mnt/guest/libandroid.c   -L/mnt/work/android/lib64 -lc
   \$SHLIB -Wl,-soname,libGLESv2.so    -o /mnt/work/android/lib64/libGLESv2.so    /mnt/guest/libGLESv2.c    -L/mnt/work/android/lib64 -lc
+  \$SHLIB -Wl,-soname,libGLESv1_CM.so -o /mnt/work/android/lib64/libGLESv1_CM.so /mnt/guest/libGLESv1_CM.c -L/mnt/work/android/lib64 -lc -ldl -lm
   \$SHLIB -Wl,-soname,libEGL.so       -o /mnt/work/android/lib64/libEGL.so       /mnt/guest/libEGL.c       -L/mnt/work/android/lib64 -lc -ldl
   \$SHLIB -Wl,-soname,libOpenSLES.so  -o /mnt/work/android/lib64/libOpenSLES.so  /mnt/guest/libOpenSLES.c  -L/mnt/work/android/lib64 -lc
   \$SHLIB -Wl,-soname,libnet_vsock.so -o /mnt/work/android/lib64/libnet_vsock.so /mnt/guest/libnet_vsock.c -L/mnt/work/android/lib64 -lc -ldl
-  gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics \
-    -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start \
-    -o /mnt/work/android/bin/unity_host /mnt/guest/unity_host.c \
-    -L/mnt/work/android/lib64 -lc -ldl -lm -lGLESv2 -lEGL
-  ls -lh /mnt/work/android/bin/unity_host /mnt/work/android/lib64/lib*.so
+  $HOST_BUILD_CMD
+  ls -lh /mnt/work/android/bin/$HOST_BIN /mnt/work/android/lib64/lib*.so
 "
 
 echo "=== [6/6] Packing read-only work.erofs ==="

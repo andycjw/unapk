@@ -19,12 +19,19 @@
     padding: 10px; position: relative; background: #07080c;
   }
   #cv {
+    --ar: 0.5625;
     height: calc(100dvh - 20px); max-width: calc(100vw - 20px); aspect-ratio: 9 / 16;
     background: #000; border: 1px solid #2b3245; border-radius: 6px;
     touch-action: none; cursor: default; display: block; outline: none;
     -webkit-tap-highlight-color: transparent;
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   }
+  body.landscape:not(.panel-hidden) #stage { flex: 1 1 auto; min-width: 0; }
+  body.landscape:not(.panel-hidden) #cv {
+    width: min(calc(100vw - 360px), calc((100dvh - 20px) * var(--ar)));
+    height: min(calc(100dvh - 20px), calc((100vw - 360px) / var(--ar)));
+  }
+  body.landscape:not(.panel-hidden) #panel { flex: 0 0 340px; }
   @media (hover: hover) {
     #cv { cursor: pointer; }
   }
@@ -48,7 +55,9 @@
     flex: 1 1 100%; width: 100vw; height: 100dvh; padding: 0;
   }
   body.panel-hidden #cv {
-    width: auto; height: auto; max-width: 100vw; max-height: 100dvh;
+    width: min(100vw, calc(100dvh * var(--ar)));
+    height: min(100dvh, calc(100vw / var(--ar)));
+    max-width: 100vw; max-height: 100dvh;
     border: none; border-radius: 0;
   }
   body.panel-hidden #panel { display: none; }
@@ -81,11 +90,20 @@
   .wv-wrap {
     position: absolute; display: none; z-index: 20; background: #fff; overflow: hidden;
   }
+  #video-overlay {
+    position: absolute; display: none; z-index: 22; background: #000;
+    object-fit: contain; cursor: pointer;
+  }
   .wv-frame { width: 100%; height: 100%; border: none; background: #fff; }
   .wv-spin {
     position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
     background: rgba(255,255,255,0.82); color: #222; font-size: 13px; z-index: 1;
     pointer-events: none;
+  }
+  .wv-close {
+    position: absolute; top: 8px; right: 8px; z-index: 2;
+    background: rgba(18, 22, 34, 0.88); color: #fff; border: 1px solid #4c5a7a;
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer;
   }
   #kb-box, #alert-box {
     background: #171b26; border: 1px solid #3c4866; border-radius: 8px;
@@ -128,6 +146,7 @@
 <body>
 <div id="stage">
   <canvas id="cv" width="720" height="1280"></canvas>
+  <video id="video-overlay" playsinline></video>
   <div id="boot-overlay">
     <div id="boot-text">Loading...</div>
     <button id="boot-show-log" class="boot-err-btn">Show Debug Log</button>
@@ -196,6 +215,8 @@ function togglePanel() {
   const currentlyHidden = document.body.classList.contains("panel-hidden");
   panelManual = currentlyHidden;
   applyPanelVisibility();
+  if (typeof wvViews !== "undefined") for (const v of wvViews.values()) wvPlace(v);
+  if (typeof placeVideoOverlay === "function") placeVideoOverlay();
 }
 window.addEventListener("resize", applyPanelVisibility);
 window.addEventListener("orientationchange", applyPanelVisibility);
@@ -282,6 +303,8 @@ if (profile.width && profile.height) {
   cv.width = profile.width;
   cv.height = profile.height;
   cv.style.aspectRatio = `${profile.width} / ${profile.height}`;
+  cv.style.setProperty("--ar", String(profile.width / profile.height));
+  document.body.classList.toggle("landscape", profile.width > profile.height);
 }
 
 const frames = Number(params.get("frames") ?? 0); // 0 = continuous interactive
@@ -859,6 +882,8 @@ let lastNonZeroVol = 1;
 }
 function applyVolume() {
   if (audioGain && audioCtx) audioGain.gain.setValueAtTime(audioStats.muted ? 0 : audioStats.volume, audioCtx.currentTime);
+  const vidEl = document.getElementById("video-overlay");
+  if (vidEl) { vidEl.muted = !!audioStats.muted; vidEl.volume = audioStats.volume; }
   for (const id of ["vol", "fab-vol"]) {
     const el = document.getElementById(id);
     if (el) el.value = audioStats.muted ? 0 : Math.round(audioStats.volume * 100);
@@ -1175,12 +1200,31 @@ window.addEventListener("message", (e) => {
     break;
   }
 });
+function wvCloseModal() {
+  for (const [nm, v] of wvViews.entries()) {
+    if (!v.closeBtn) continue;
+    v.fr.src = "about:blank";
+    v.wrap.remove();
+    wvViews.delete(nm);
+    sendInput(13);
+    return true;
+  }
+  return false;
+}
 function wvOp(m) {
   const v = wvViews.get(m.name);
   switch (m.op) {
     case "init": {
       const nv = wvMake(m.name);
       nv.x = m.x | 0; nv.y = m.y | 0; nv.w = m.w | 0; nv.h = m.h | 0;
+      if (m.closeBtn && !nv.closeBtn) {
+        const btn = document.createElement("button");
+        btn.className = "wv-close";
+        btn.textContent = "✕ Close";
+        btn.onclick = () => wvCloseModal();
+        nv.wrap.appendChild(btn);
+        nv.closeBtn = btn;
+      }
       wvPlace(nv);
       break;
     }
@@ -1295,6 +1339,17 @@ async function handleInputConn(conn) {
             }
           } else if (msg.t === "wv") {
             wvOp(msg);
+          } else if (msg.t === "video") {
+            playGameVideo(msg.src || "");
+          } else if (msg.t === "openurl") {
+            const u = String(msg.url || "").trim();
+            if (/^https?:\/\//i.test(u)) {
+              log(`[openurl] ${u}`);
+              window.open(u, "_blank", "noopener,noreferrer");
+            } else if (u.startsWith("file:///android_asset/")) {
+              wvOp({ op: "init", name: "legal", x: 0, y: 0, w: dispW, h: dispH, closeBtn: true });
+              wvOp({ op: "load", name: "legal", url: u });
+            }
           }
         } catch {}
       }
@@ -1305,9 +1360,8 @@ async function handleInputConn(conn) {
   }
 }
 
-// Canvas pointer -> 720x1280 Android MotionEvent
-let dragging = false;
-let lastMoveTs = 0;
+// Canvas pointer -> Android MotionEvent (multi-touch ready)
+const activePointers = new Map();
 function canvasCoords(ev) {
   const r = cv.getBoundingClientRect();
   return [
@@ -1319,27 +1373,97 @@ cv.addEventListener("touchstart", (ev) => { ev.preventDefault(); }, { passive: f
 cv.addEventListener("contextmenu", (ev) => { ev.preventDefault(); });
 cv.addEventListener("pointerdown", (ev) => {
   ev.preventDefault();
-  cv.setPointerCapture(ev.pointerId);
-  dragging = true;
+  try { cv.setPointerCapture(ev.pointerId); } catch {}
+  activePointers.set(ev.pointerId, 0);
   const [x, y] = canvasCoords(ev);
-  sendInput(0, x, y);
+  sendInput(0, x, y, String(ev.pointerId));
 });
 cv.addEventListener("pointermove", (ev) => {
-  if (!dragging) return;
+  if (!activePointers.has(ev.pointerId)) return;
   const now = performance.now();
-  if (now - lastMoveTs < 14) return;
-  lastMoveTs = now;
+  if (now - activePointers.get(ev.pointerId) < 14) return;
+  activePointers.set(ev.pointerId, now);
   const [x, y] = canvasCoords(ev);
-  sendInput(2, x, y);
+  sendInput(2, x, y, String(ev.pointerId));
 });
 function endDrag(ev) {
-  if (!dragging) return;
-  dragging = false;
+  if (!activePointers.has(ev.pointerId)) return;
+  activePointers.delete(ev.pointerId);
   const [x, y] = canvasCoords(ev);
-  sendInput(1, x, y);
+  sendInput(1, x, y, String(ev.pointerId));
 }
 cv.addEventListener("pointerup", endDrag);
 cv.addEventListener("pointercancel", endDrag);
+
+// Native video cutscene overlay (e.g., Retro Engine playIntroMovie)
+const videoEl = document.getElementById("video-overlay");
+let videoActive = false;
+function placeVideoOverlay() {
+  if (!videoActive) return;
+  videoEl.style.left = cv.offsetLeft + "px";
+  videoEl.style.top = cv.offsetTop + "px";
+  videoEl.style.width = cv.clientWidth + "px";
+  videoEl.style.height = cv.clientHeight + "px";
+}
+function stopGameVideo() {
+  if (!videoActive) return;
+  videoActive = false;
+  try { videoEl.pause(); } catch {}
+  videoEl.removeAttribute("src");
+  videoEl.load();
+  videoEl.style.display = "none";
+  sendInput(12);
+}
+function playGameVideo(rawName) {
+  let base = String(rawName || "").split("/").pop().trim();
+  if (!base) { sendInput(12); return; }
+  if (!/\.[a-z0-9]+$/i.test(base)) base += ".mp4";
+  const url = "/build/movies/" + encodeURIComponent(base);
+  log(`[video] playing ${base}`);
+  videoActive = true;
+  placeVideoOverlay();
+  videoEl.style.display = "block";
+  videoEl.muted = !!audioStats.muted;
+  videoEl.volume = audioStats.volume;
+  videoEl.src = url;
+  videoEl.play().catch((err) => {
+    log(`[video] autoplay blocked (${err}), trying muted`);
+    videoEl.muted = true;
+    videoEl.play().catch(() => stopGameVideo());
+  });
+}
+videoEl.addEventListener("ended", stopGameVideo);
+videoEl.addEventListener("error", () => { log("[video] load/play error"); stopGameVideo(); });
+videoEl.addEventListener("pointerdown", (ev) => { ev.preventDefault(); stopGameVideo(); });
+window.addEventListener("resize", placeVideoOverlay);
+
+// Gamepad-style keyboard controls (Arrows + Space/Z/X/C/Enter + Esc/Backspace for Back)
+const GAME_KEY_MAP = {
+  ArrowUp: 1, ArrowDown: 2, ArrowLeft: 3, ArrowRight: 4,
+  Space: 5, KeyZ: 5, KeyX: 6, KeyC: 7, Enter: 8,
+};
+if (profile.hostBin && profile.hostBin !== "unity_host") {
+  window.addEventListener("keydown", (ev) => {
+    if (state.softInputOpen || ev.target?.tagName === "INPUT" || ev.repeat) return;
+    if (ev.code === "Escape" || ev.code === "Backspace") {
+      ev.preventDefault();
+      if (videoActive) stopGameVideo();
+      else if (wvCloseModal()) return;
+      else sendInput(5);
+      return;
+    }
+    const k = GAME_KEY_MAP[ev.code];
+    if (k) {
+      ev.preventDefault();
+      if (videoActive && (k === 5 || k === 6 || k === 8)) { stopGameVideo(); return; }
+      sendInput(11, k, 1);
+    }
+  });
+  window.addEventListener("keyup", (ev) => {
+    const k = GAME_KEY_MAP[ev.code];
+    if (k) { ev.preventDefault(); sendInput(11, k, 0); }
+  });
+}
 
 document.getElementById("kb-ok").onclick = () => {
   kbModal.classList.remove("open");
@@ -1355,7 +1479,7 @@ kbInput.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") document.getElementById("kb-ok").click();
   else if (ev.key === "Escape") document.getElementById("kb-cancel").click();
 });
-document.getElementById("btn-back").onclick = () => sendInput(5);
+document.getElementById("btn-back").onclick = () => { if (videoActive) stopGameVideo(); else if (!wvCloseModal()) sendInput(5); };
 document.getElementById("btn-dump").onclick = () => sendInput(6);
 
 let lastSwaps = 0, lastGlMs = 0, lastHudTs = performance.now(), fps = 0, glMsPerFrame = 0;
@@ -1569,13 +1693,14 @@ try {
     "LD_PRELOAD=/mnt/work/android/lib64/libnet_vsock.so",
   ].filter(Boolean).join(" ");
 
+  const hostBin = profile.hostBin || "unity_host";
   const guestCmd = [
     "set -e",
     "mkdir -p /mnt/work /.config/mono/certs/CA /.config/mono/certs/Root /root/.config/mono/certs/CA /root/.config/mono/certs/Root",
     "mount -t erofs -o ro /dev/wdb /mnt/work",
     mountData,
     ...caCopy,
-    `${envParts} /mnt/work/android/bin/linker64 /mnt/work/android/bin/unity_host`,
+    `${envParts} /mnt/work/android/bin/linker64 /mnt/work/android/bin/${hostBin}`,
   ].join(" && ");
 
   // Stream stdout/stderr live via spawn(pty:false)

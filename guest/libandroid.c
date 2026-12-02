@@ -1,9 +1,32 @@
 #include <stddef.h>
 typedef int int32_t;
 typedef long ssize_t;
+typedef long off_t;
+typedef unsigned long uint64_t;
+typedef long int64_t;
+typedef unsigned short uint16_t;
+typedef unsigned char uint8_t;
 
 extern char *getenv(const char *name);
 extern long strtol(const char *nptr, char **endptr, int base);
+extern int snprintf(char *buf, size_t sz, const char *fmt, ...);
+extern void *malloc(size_t sz);
+extern void free(void *p);
+extern int open(const char *path, int flags, ...);
+extern ssize_t read(int fd, void *buf, size_t count);
+extern off_t lseek(int fd, off_t offset, int whence);
+extern int close(int fd);
+extern void *opendir(const char *name);
+extern void *readdir(void *dirp);
+extern int closedir(void *dirp);
+
+struct bionic_dirent {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[256];
+};
 
 static int32_t env_dim(const char *k, int32_t def) {
     const char *s = getenv(k);
@@ -62,3 +85,82 @@ const char *ASensor_getName(const void *s) { (void)s; return "stub"; }
 float ASensor_getResolution(const void *s) { (void)s; return 0.0f; }
 int ASensor_getType(const void *s) { (void)s; return 0; }
 const char *ASensor_getVendor(const void *s) { (void)s; return "stub"; }
+
+/* ---- Generic AAssetManager backed by /mnt/work/app/apk_assets/assets ---- */
+static int dummy_asset_mgr = 0x5555;
+typedef struct {
+    int fd;
+    off_t len;
+} SimpleAsset;
+
+void *AAssetManager_fromJava(void *env, void *assetManager) {
+    (void)env; (void)assetManager;
+    return &dummy_asset_mgr;
+}
+
+void *AAssetManager_open(void *mgr, const char *filename, int mode) {
+    (void)mgr; (void)mode;
+    if (!filename) return NULL;
+    while (*filename == '/') filename++;
+    char path[1024];
+    snprintf(path, sizeof(path), "/mnt/work/app/apk_assets/assets/%s", filename);
+    int fd = open(path, 0 /* O_RDONLY */);
+    if (fd < 0) return NULL;
+    off_t len = lseek(fd, 0, 2 /* SEEK_END */);
+    lseek(fd, 0, 0 /* SEEK_SET */);
+    SimpleAsset *a = (SimpleAsset *)malloc(sizeof(SimpleAsset));
+    if (!a) { close(fd); return NULL; }
+    a->fd = fd;
+    a->len = (len >= 0) ? len : 0;
+    return a;
+}
+
+int AAsset_read(void *asset, void *buf, size_t count) {
+    SimpleAsset *a = (SimpleAsset *)asset;
+    if (!a || a->fd < 0 || !buf) return -1;
+    ssize_t r = read(a->fd, buf, count);
+    return (int)r;
+}
+
+off_t AAsset_seek(void *asset, off_t offset, int whence) {
+    SimpleAsset *a = (SimpleAsset *)asset;
+    if (!a || a->fd < 0) return -1;
+    return lseek(a->fd, offset, whence);
+}
+
+off_t AAsset_getLength(void *asset) {
+    SimpleAsset *a = (SimpleAsset *)asset;
+    return a ? a->len : 0;
+}
+
+void AAsset_close(void *asset) {
+    SimpleAsset *a = (SimpleAsset *)asset;
+    if (!a) return;
+    if (a->fd >= 0) close(a->fd);
+    free(a);
+}
+
+void *AAssetManager_openDir(void *mgr, const char *dirName) {
+    (void)mgr;
+    const char *sub = dirName ? dirName : "";
+    while (*sub == '/') sub++;
+    char path[1024];
+    if (*sub) snprintf(path, sizeof(path), "/mnt/work/app/apk_assets/assets/%s", sub);
+    else snprintf(path, sizeof(path), "/mnt/work/app/apk_assets/assets");
+    return opendir(path);
+}
+
+const char *AAssetDir_getNextFileName(void *assetDir) {
+    if (!assetDir) return NULL;
+    struct bionic_dirent *de;
+    while ((de = (struct bionic_dirent *)readdir(assetDir))) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == 0 || (de->d_name[1] == '.' && de->d_name[2] == 0)))
+            continue;
+        return de->d_name;
+    }
+    return NULL;
+}
+
+void AAssetDir_close(void *assetDir) {
+    if (assetDir) closedir(assetDir);
+}

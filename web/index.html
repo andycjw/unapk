@@ -851,9 +851,11 @@ function unlockAudio() {
 window.addEventListener("pointerdown", unlockAudio, { passive: true });
 window.addEventListener("keydown", unlockAudio, { passive: true });
 
+let lastNonZeroVol = 1;
 {
   const storedVol = localStorage.getItem("unapk:vol");
   audioStats.volume = storedVol === null ? 1 : Math.min(1, Math.max(0, Number(storedVol) || 0));
+  if (audioStats.volume > 0) lastNonZeroVol = audioStats.volume;
 }
 function applyVolume() {
   if (audioGain && audioCtx) audioGain.gain.setValueAtTime(audioStats.muted ? 0 : audioStats.volume, audioCtx.currentTime);
@@ -866,7 +868,15 @@ function applyVolume() {
   document.getElementById("fab-mute").textContent = off ? "🔇" : "🔊";
 }
 function toggleMute() {
-  audioStats.muted = !audioStats.muted;
+  if (audioStats.muted || audioStats.volume === 0) {
+    audioStats.muted = false;
+    if (audioStats.volume === 0) {
+      audioStats.volume = lastNonZeroVol > 0 ? lastNonZeroVol : 1;
+      localStorage.setItem("unapk:vol", String(audioStats.volume));
+    }
+  } else {
+    audioStats.muted = true;
+  }
   ensureAudioContext(audioStats.sampleRate || 48000);
   applyVolume();
 }
@@ -877,6 +887,7 @@ for (const id of ["vol", "fab-vol"]) {
   el.onpointerdown = (e) => el.setPointerCapture(e.pointerId);
   el.oninput = () => {
     audioStats.volume = el.value / 100;
+    if (audioStats.volume > 0) lastNonZeroVol = audioStats.volume;
     audioStats.muted = false;
     localStorage.setItem("unapk:vol", String(audioStats.volume));
     ensureAudioContext(audioStats.sampleRate || 48000);

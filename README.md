@@ -1,23 +1,25 @@
 # unapk
 
-Run unmodified **ARM64 Unity, native NDK, and Java/GLES2 Android APKs/XAPKs** directly in Chrome — no Android VM, no cloud streaming, no game binary patches.
+Run unmodified **ARM64 & 32-bit ARM (`armeabi-v7a`) Unity, native NDK, and Java/GLES2 Android APKs/XAPKs** directly in Chrome — no Android VM, no cloud streaming, no game binary patches.
 
-`unapk` layers a thin Android compatibility runtime (Bionic/JNI/GLES/OpenSL ES for native apps, or Alpine OpenJDK 8 + `android.*` JNI shims for Java/DEX games) on top of [**unkernel**](https://github.com/pithings/unkernel) (real ARM64 Linux 7.3.4 in WebAssembly + `kwemu` dynamic JIT). Graphics (OpenGL ES 1.1, 2.0, and 3.0) stream to WebGL2, audio streams to the Web Audio API, multi-touch/keyboard/dialogs/video overlays stream over `AF_VSOCK`, and `/data` saves persist across reloads in browser IndexedDB.
+`unapk` layers a thin Android compatibility runtime (Bionic/JNI/GLES/OpenSL ES for ARM64 native apps, user-mode `qemu-arm` + 32-bit Bionic for legacy `armeabi-v7a` native apps, or Alpine OpenJDK 8 + `android.*` JNI shims for Java/DEX games) on top of [**unkernel**](https://github.com/pithings/unkernel) (real ARM64 Linux 7.3.4 in WebAssembly + `kwemu` dynamic JIT). Graphics (OpenGL ES 1.1, 2.0, and 3.0) stream to WebGL2, audio streams to the Web Audio API, multi-touch/keyboard/dialogs/video overlays stream over `AF_VSOCK`, and `/data` saves persist across reloads in browser IndexedDB.
 
 ### Verified Targets
 
-- **Terra Battle 5.5.7 (`profiles/terra-battle`, Unity IL2CPP):** unmodified `libunity.so` + `libil2cpp.so` running at locked **60 fps** (~120–166 fps uncapped) in Chrome & mobile browsers against [**reTB**](https://codeberg.org/WkmKsk/reTB), with full WebGL2 rendering, 48 kHz OpenSL ES BGM/SFX, persistent saves, sandboxed UniWebView notices, and playable combat.
-- **Sonic CD Classic 4.0.0 (`profiles/sonic-cd`, non-Unity Retro Engine C++ NDK):** unmodified `libRetroEngineJNI.so` (GLES 1.1 + `Data.rsdk.xmf`, `.xapk` split bundle) booting in **~0.7s** to locked **60 fps** with 44.1 kHz OpenSL ES stereo audio, multi-touch + keyboard controls, native HTML5 `<video>` cutscene playback, and **no backend required**.
+- **Terra Battle 5.5.7 (`profiles/terra-battle`, ARM64 Unity IL2CPP):** unmodified `libunity.so` + `libil2cpp.so` running at locked **60 fps** (~120–166 fps uncapped) in Chrome & mobile browsers against [**reTB**](https://codeberg.org/WkmKsk/reTB), with full WebGL2 rendering, 48 kHz OpenSL ES BGM/SFX, persistent saves, sandboxed UniWebView notices, and playable combat.
+- **Sonic CD Classic 4.0.0 (`profiles/sonic-cd`, ARM64 Retro Engine C++ NDK):** unmodified `libRetroEngineJNI.so` (GLES 1.1 + `Data.rsdk.xmf`, `.xapk` split bundle) booting in **~0.7s** to locked **60 fps** with 44.1 kHz OpenSL ES stereo audio, multi-touch + keyboard controls, native HTML5 `<video>` cutscene playback, and **no backend required**.
 - **Flappy Bird 1.3 (`profiles/flappy-bird`, Java/DEX AndEngine GLES2):** unmodified `classes.dex` + `atlas.png` + `res/raw/atlas.txt` + OGG SFX booting in **~1.0s** to locked **60 fps** with 44.1 kHz stereo `SoundPool` audio, touch + Space/Up controls, persistent high-score saves, and **no Android `system.img` or backend required**.
+- **Angry Birds Classic 1.6.3 (`profiles/angry-birds`, 32-bit `armeabi-v7a` Rovio Ka3D NDK):** unmodified 2011 32-bit `libangrybirds.so` (GLES 1.1 + ETC1 GPU textures + Box2D + Lua + MP3/WAV mixer) running via user-mode `qemu-arm` + 32-bit Android Bionic at **~55–60 fps** with 16 kHz audio (Catmull-Rom resampled), slingshot multi-touch, persistent high-score saves, and **no backend required**.
 
 ---
 
 ## Scope (What Works Today)
 
 - **Works:**
-  - Unmodified ARM64 (`arm64-v8a`) **Unity** (IL2CPP / Mono) and **Retro Engine (RSDK)** native APKs/XAPKs (`unity_host`, `retro_host`).
+  - Unmodified **ARM64 (`arm64-v8a`)** **Unity** (IL2CPP / Mono) and **Retro Engine (RSDK)** native APKs/XAPKs (`unity_host`, `retro_host`).
+  - Unmodified **32-bit ARM (`armeabi-v7a`)** **Rovio Ka3D** (`com.rovio.ka3d`) native APKs (`ka3d_host` via bundled user-mode `qemu-arm` + 32-bit Bionic).
   - Classic **Java/DEX GLES2 / AndEngine** APKs (`dex_host`) that run on `GLSurfaceView` + `GLES20` + `BitmapFactory` + `SoundPool` + `SharedPreferences` (converted via `dex2jar` at build time and executed on a bundled Alpine ARM64 OpenJDK 8 JRE).
-- **Not yet supported:** Closed-source 32-bit-only (`armeabi-v7a`) native `.so` libraries, native engines without a host yet (e.g. `NativeActivity`, SDL2, libGDX, Cocos2d-x, Godot, Unreal), and Android UI-toolkit apps (`View` / XML layouts / Compose) that require the full AOSP framework.
+- **Not yet supported:** Native engines without a host yet (e.g. `NativeActivity`, SDL2, libGDX, Cocos2d-x, Godot, Unreal), 32-bit titles that require full OpenSL ES/network shims not yet wired for `armeabi-v7a`, and Android UI-toolkit apps (`View` / XML layouts / Compose) that require the full AOSP framework.
 
 ---
 
@@ -26,26 +28,28 @@ Run unmodified **ARM64 Unity, native NDK, and Java/GLES2 Android APKs/XAPKs** di
 ```text
 unapk/
 ├── package.json                      # npm dependency: unkernel (prebuilt wasm + JS)
-├── guest/                            # generic ARM64 Android/engine shims (Bionic C & musl JNI/Java)
+├── guest/                            # generic ARM64/ARM32 Android/engine shims (Bionic C & musl JNI/Java)
 │   ├── unity_host.c                  # Unity JNI lifecycle host, UWR, SharedPrefs, UniWebView, input
 │   ├── retro_host.c                  # Retro Engine (RSDK) JNI host, multi-touch, keyboard, video trigger
+│   ├── ka3d_host.c                   # Rovio Ka3D (com.rovio.ka3d) dual-arch JNI host, ZIP assets, audio pump
 │   ├── libunapk_java.c               # Generic Java/DEX JNI bridge (GLES20, libpng, SoundPool OGG mixer, input)
 │   ├── libandengine.c                # Open-source AndEngine JNI helpers (BufferUtils, GLES20Fix)
 │   ├── java_shim/                    # Minimal pure-Java android.* / khronos.* shim + UnapkDexMain runner
 │   ├── libGLESv2.c                   # OpenGL ES 2/3 → AF_VSOCK:5000 binary command serializer
-│   ├── libGLESv1_CM.c                # Generic OpenGL ES 1.1 fixed-function → libGLESv2.so shim
+│   ├── libGLESv1_CM.c                # Generic OpenGL ES 1.1 fixed-function (multitexture + ETC1) → libGLESv2.so
 │   ├── libEGL.c                      # EGL 1.4 shim
 │   ├── libOpenSLES.c                 # OpenSL ES 1.0.1 → AF_VSOCK:5003 real-time PCM streamer
 │   ├── libnet_vsock.c                # LD_PRELOAD TCP → AF_VSOCK:5001 redirector
 │   ├── libandroid.c                  # ANativeWindow / AAssetManager / ALooper / ASensorManager shims
 │   └── liblog.c                      # __android_log_* → stderr
 ├── web/
-│   ├── index.html                    # Browser player (WebGL2, Web Audio, volume, multi-touch/KB, <video>, UniWebView, IndexedDB)
+│   ├── index.html                    # Browser player (WebGL2, Web Audio + resampler, multi-touch/KB, <video>, UniWebView, IndexedDB)
 │   ├── sw.js                         # Service Worker persistent Cache API for wasm/erofs Range chunks
 │   └── server.mjs                    # COOP/COEP HTTP/Range server + WS-to-TCP + /raw UWR relay + allowlisted /wv proxy
 ├── scripts/
-│   ├── run_guest.mjs                 # Node unkernel runner (Bionic extract + Alpine gcc/javac compile)
-│   ├── patch_bionic_tbi.py           # 24-insn Android 13/14/15 Scudo TBI pointer-tag patcher
+│   ├── run_guest.mjs                 # Node unkernel runner (Bionic extract + Alpine gcc/clang/javac compile)
+│   ├── patch_bionic_tbi.py           # 24-insn Android 13/14/15 Scudo TBI pointer-tag patcher (arm64-v8a)
+│   ├── patch_bionic32.py             # 32-bit Android Bionic __NR_personality stub patcher (armeabi-v7a)
 │   ├── setup.sh                      # One-command APK/XAPK extract, shim/dex2jar build & EROFS packer
 │   ├── start.sh                      # Launches profile backend (if any) + web/server.mjs
 │   └── ci_check.mjs                  # Automated syntax, /wv security, boot, audio, and uncapped FPS check
@@ -57,10 +61,12 @@ unapk/
 │   │   └── start_backend.sh          # Starts reTB HTTP (:8080) + TLS (:9443)
 │   ├── sonic-cd/                     # Non-Unity Retro Engine offline profile (GLES 1.1 + XAPK)
 │   │   └── profile.json              # Landscape 854x480, hostBin: "retro_host"
-│   └── flappy-bird/                  # Java/DEX AndEngine offline profile (GLES 2.0 + OGG SoundPool)
-│       ├── profile.json              # Portrait 576x1024, hostBin: "dex_host", mainActivity
-│       └── stubs/                    # Offline no-op stubs for legacy AdMob / Play Games classes
-└── build/                            # gitignored (alpine.erofs, apkcache*, tools/, <profile>/work.erofs)
+│   ├── flappy-bird/                  # Java/DEX AndEngine offline profile (GLES 2.0 + OGG SoundPool)
+│   │   ├── profile.json              # Portrait 576x1024, hostBin: "dex_host", mainActivity
+│   │   └── stubs/                    # Offline no-op stubs for legacy AdMob / Play Games classes
+│   └── angry-birds/                  # 32-bit armeabi-v7a Rovio Ka3D offline profile (GLES 1.1 + qemu-arm)
+│       └── profile.json              # Landscape 854x480, abi: "armeabi-v7a", hostBin: "ka3d_host"
+└── build/                            # gitignored (alpine.erofs, apkcache*, bionic32/, tools/, <profile>/work.erofs)
 ```
 
 ---
@@ -78,6 +84,7 @@ unapk/
 │   └── IndexedDB ext4 (/data) ◄── virtio-blk ──────► unkernel.wasm          │
 │                                      └─ Linux 7.3.4 + kwemu JIT            │
 │                                         ├─ Bionic linker64 + unity/retro   │
+│                                         ├─ qemu-arm + Bionic32 + ka3d_host │
 │                                         └─ Alpine OpenJDK 8 + dex_host     │
 └───────────────────────────────┬───────────────────────────────────────────┘
                                 │ HTTP / Range / WebSocket /tcp/{80,443,9500}
@@ -129,6 +136,9 @@ Install any ARM64 (`arm64-v8a`) Android system image (tested with **Android 14 /
 ### Option B — Pre-extracted Bionic Directory
 If you already extracted the 8 ARM64 files into `<dir>/bin/linker64` and `<dir>/lib64/*.so`, pass `--bionic-dir <dir>` to `setup.sh` (TBI patching is still applied automatically).
 
+### 32-bit `armeabi-v7a` Bionic Runtime (for legacy 32-bit profiles like Angry Birds)
+For profiles with `"abi": "armeabi-v7a"`, `setup.sh` looks for 7 32-bit Android Bionic files (`bin/linker` and `lib/{libc,libm,libdl,libc++,libstdc++,libz}.so`, ~6.3 MB total) in `$BUILD_ROOT/bionic32` (or `--bionic-dir <dir>`). Extract them once from an Android 7.0 (`armeabi-v7a-24`) system image — `setup.sh` automatically runs `scripts/patch_bionic32.py` to stub out `__NR_personality` (136) for AArch64-only `unkernel`, cross-compiles all guest shims with `clang --target=armv7a-linux-androideabi24`, and bundles Alpine's `qemu-arm`.
+
 ---
 
 ## Quick Start
@@ -166,9 +176,16 @@ Open **`http://localhost:5299/`** in Chrome. Play with touch/multi-touch or desk
 ```
 Open **`http://localhost:5299/`** in Chrome. Tap/click or press **Space** / **Up Arrow** to flap. High scores persist in browser IndexedDB.
 
+### 2D. Angry Birds Classic 1.6.3 (32-bit `armeabi-v7a` Rovio Ka3D via `qemu-arm`, offline APK)
+```sh
+./scripts/setup.sh angry-birds /path/to/com.rovio.angrybirds.apk
+./scripts/start.sh angry-birds
+```
+Open **`http://localhost:5299/`** in Chrome. Drag the slingshot with mouse or touch (multi-touch zoom supported), press **Esc / Back** for pause, and high scores/unlocked levels persist in browser IndexedDB.
+
 ### Common `setup.sh` Flags & `start.sh` Env Vars
 - `--android-sysimg /path/to/system.img` — explicit Android ARM64 system image
-- `--bionic-dir /path/to/android` — reuse already-extracted `bin/linker64` + `lib64/*.so`
+- `--bionic-dir /path/to/android` — reuse already-extracted `bin/linker64` + `lib64/*.so` (or `bin/linker` + `lib/*.so` for `armeabi-v7a`)
 - `--ca-der /path/to/ca.der` — explicit DER root CA cert for guest Mono TLS
 - `--build-root /Volumes/External/unapk-build` (or `UNAPK_BUILD_ROOT=...`) — store large build outputs (`work.erofs`, `alpine.erofs`, `movies/`) on an external drive
 - `PORT=<port>` — override `web/server.mjs`'s default `5299` HTTP port (e.g. `PORT=5300 ./scripts/start.sh <profile>` when running multiple profiles at once)
@@ -197,6 +214,6 @@ node scripts/ci_check.mjs --skip-browser   # fast ~1s static syntax + /wv SSRF/s
 
 ## Adding Another APK Profile
 
-1. Create `profiles/<game-id>/profile.json` with `package`, `version`, `width`, `height`, `saveDbName`, optional `hostBin` (`"unity_host"` default, `"retro_host"`, or `"dex_host"` + `mainActivity`), and optional `hosts`/`portMap`.
+1. Create `profiles/<game-id>/profile.json` with `package`, `version`, `width`, `height`, `saveDbName`, optional `abi` (`"arm64-v8a"` default or `"armeabi-v7a"`), optional `hostBin` (`"unity_host"` default, `"retro_host"`, `"ka3d_host"`, or `"dex_host"` + `mainActivity`), and optional `hosts`/`portMap`.
 2. For `dex_host` profiles, optionally add `profiles/<game-id>/stubs/` for offline no-op stubs (e.g. legacy ad/Play Services SDKs). For online games, optionally add `profiles/<game-id>/start_backend.sh`.
 3. Run `./scripts/setup.sh <game-id> /path/to/game.apk` (or `.xapk`) and `./scripts/start.sh <game-id>`.

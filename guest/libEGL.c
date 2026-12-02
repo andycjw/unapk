@@ -1,5 +1,5 @@
 #include <stddef.h>
-typedef unsigned long uint64_t;
+typedef unsigned long long uint64_t;
 
 extern int dprintf(int fd, const char *fmt, ...);
 extern void *dlopen(const char *filename, int flag);

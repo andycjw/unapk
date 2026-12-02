@@ -35,7 +35,8 @@ fi
 BUILD_DIR="$BUILD_ROOT/$PROFILE"
 WORK_DIR="$BUILD_DIR/work"
 HOST_BIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("hostBin","unity_host"))' "$PROFILE_DIR/profile.json")"
-mkdir -p "$BUILD_ROOT" "$WORK_DIR/android/bin" "$WORK_DIR/android/lib64" "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets"
+ABI="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("abi","arm64-v8a"))' "$PROFILE_DIR/profile.json")"
+mkdir -p "$BUILD_ROOT" "$WORK_DIR/android/bin" "$WORK_DIR/android/lib64" "$WORK_DIR/android/lib" "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets"
 
 echo "=== [1/6] Installing unkernel npm package ==="
 if [ ! -f "$ROOT/node_modules/unkernel/dist/unkernel.wasm" ]; then
@@ -54,9 +55,25 @@ if [ ! -f "$ALPINE_EROFS" ]; then
   ' "$ALPINE_EROFS")
 fi
 
-echo "=== [3/6] Extracting Android ARM64 Bionic runtime ==="
+echo "=== [3/6] Extracting Android Bionic runtime (abi=$ABI) ==="
 if [ "$HOST_BIN" = "dex_host" ]; then
   echo "  Skipping Bionic extraction (dex_host uses bundled Alpine JVM)"
+elif [ "$ABI" = "armeabi-v7a" ]; then
+  B32_SRC="${BIONIC_DIR:-$BUILD_ROOT/bionic32}"
+  if [ ! -f "$B32_SRC/bin/linker" ] || [ ! -f "$B32_SRC/lib/libc.so" ]; then
+    echo "  ERROR: 32-bit Bionic runtime not found at $B32_SRC (expected bin/linker and lib/libc.so)." >&2
+    echo "  Pass --bionic-dir <dir> or extract Android armeabi-v7a Bionic into $BUILD_ROOT/bionic32." >&2
+    exit 1
+  fi
+  cp "$B32_SRC/bin/linker" "$WORK_DIR/android/bin/linker.orig"
+  for lib in libc.so libm.so libdl.so libc++.so libstdc++.so libz.so; do
+    [ -f "$B32_SRC/lib/$lib" ] && cp "$B32_SRC/lib/$lib" "$WORK_DIR/android/lib/$lib"
+  done
+  cp "$WORK_DIR/android/lib/libc.so" "$WORK_DIR/android/lib/libc.so.orig"
+  python3 "$ROOT/scripts/patch_bionic32.py" "$WORK_DIR/android/bin/linker.orig" "$WORK_DIR/android/bin/linker"
+  python3 "$ROOT/scripts/patch_bionic32.py" "$WORK_DIR/android/lib/libc.so.orig" "$WORK_DIR/android/lib/libc.so"
+  chmod +x "$WORK_DIR/android/bin/linker"
+  rm -f "$WORK_DIR/android/bin/linker.orig" "$WORK_DIR/android/lib/libc.so.orig"
 elif [ -n "$BIONIC_DIR" ]; then
   [ "$BIONIC_DIR/bin/linker64" -ef "$WORK_DIR/android/bin/linker64" ] || cp "$BIONIC_DIR/bin/linker64" "$WORK_DIR/android/bin/linker64"
   for lib in libc.so libm.so libdl.so libdl_android.so libc++.so libstdc++.so libz.so libc.so.orig; do
@@ -155,7 +172,7 @@ print(0)
   fi
   cp "$WORK_DIR/android/lib64/libc.so" "$WORK_DIR/android/lib64/libc.so.orig"
 fi
-if [ "$HOST_BIN" != "dex_host" ]; then
+if [ "$HOST_BIN" != "dex_host" ] && [ "$ABI" != "armeabi-v7a" ]; then
   if [ -f "$WORK_DIR/android/lib64/libc.so.orig" ]; then
     python3 "$ROOT/scripts/patch_bionic_tbi.py" "$WORK_DIR/android/lib64/libc.so.orig" "$WORK_DIR/android/lib64/libc.so"
   else
@@ -171,10 +188,10 @@ if [ "$HOST_BIN" = "dex_host" ]; then
   cp "$APK_PATH" "$WORK_DIR/app/source.apk"
 fi
 
-python3 - "$APK_PATH" "$WORK_DIR/app" "$BUILD_DIR/movies" "$HOST_BIN" <<'PY'
+python3 - "$APK_PATH" "$WORK_DIR/app" "$BUILD_DIR/movies" "$HOST_BIN" "$ABI" <<'PY'
 import io, os, struct, sys, zipfile
 
-pkg_path, app_dir, movies_dir, host_bin = sys.argv[1:5]
+pkg_path, app_dir, movies_dir, host_bin, abi = sys.argv[1:6]
 lib_dir = os.path.join(app_dir, "lib")
 assets_root = os.path.join(app_dir, "apk_assets")
 unity_skip = {
@@ -235,11 +252,15 @@ def parse_arsc_raw_index(arsc):
 
 def extract_from_apk(z, label):
     has_unity = False
+    lib_prefix = f"lib/{abi}/"
+    has_exact_abi = any(n.startswith(lib_prefix) and n.endswith(".so") for n in z.namelist())
+    if not has_exact_abi and abi == "armeabi-v7a":
+        lib_prefix = "lib/armeabi/"
     for info in z.infolist():
         nm = info.filename
         if nm.endswith("/"):
             continue
-        if nm.startswith("lib/arm64-v8a/") and nm.endswith(".so"):
+        if nm.startswith(lib_prefix) and nm.endswith(".so"):
             base = os.path.basename(nm)
             dst = os.path.join(lib_dir, base)
             with z.open(info) as src, open(dst, "wb") as out:
@@ -401,6 +422,48 @@ if [ "$HOST_BIN" = "dex_host" ]; then
     find "$BUILD_ROOT/apkcache-jvm" -name '._*' -delete
   fi
   rm -rf "$WORK_DIR/_stubs" "$WORK_DIR/apkcache" "$WORK_DIR/apkcache-jvm"
+elif [ "$ABI" = "armeabi-v7a" ]; then
+  APK_CACHE_ARG=""
+  USE_NET=1
+  SAVE_ARM32_CACHE=0
+  if [ -d "$BUILD_ROOT/apkcache-arm32" ] && ls "$BUILD_ROOT/apkcache-arm32/"*.apk >/dev/null 2>&1; then
+    rm -rf "$WORK_DIR/apkcache-arm32" && mkdir -p "$WORK_DIR/apkcache-arm32"
+    cp "$BUILD_ROOT/apkcache-arm32/"*.apk "$WORK_DIR/apkcache-arm32/"
+    find "$WORK_DIR/apkcache-arm32" -name '._*' -delete
+    APK_CACHE_ARG="apk add --no-network --allow-untrusted /mnt/work/apkcache-arm32/*.apk >/dev/null"
+    USE_NET=0
+  else
+    rm -rf "$WORK_DIR/apkcache-arm32" && mkdir -p "$WORK_DIR/apkcache-arm32"
+    APK_CACHE_ARG="echo https://dl-cdn.alpinelinux.org/alpine/v3.24/community >> /etc/apk/repositories && apk update >/dev/null && apk fetch --recursive -o /mnt/work/apkcache-arm32 qemu-arm clang lld >/dev/null && apk add --no-network --allow-untrusted /mnt/work/apkcache-arm32/*.apk >/dev/null"
+    SAVE_ARM32_CACHE=1
+  fi
+  HOST_BUILD_CMD=""
+  if [ "$HOST_BIN" = "ka3d_host" ]; then
+    HOST_BUILD_CMD='$CC32 -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/ka3d_host /mnt/guest/ka3d_host.c -L/mnt/work/android/lib -lc -ldl -lm -lz -lEGL'
+  else
+    HOST_BUILD_CMD="\$CC32 -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/$HOST_BIN /mnt/guest/${HOST_BIN}.c -L/mnt/work/android/lib -lc -ldl -lm -lEGL"
+  fi
+  DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" TIMEOUT_MS=300000 node "$ROOT/scripts/run_guest.mjs" "
+    set -e
+    $APK_CACHE_ARG
+    cp /usr/bin/qemu-arm /mnt/work/android/bin/qemu-arm
+    chmod +x /mnt/work/android/bin/qemu-arm
+    CC32='clang --target=armv7a-linux-androideabi24 -mfloat-abi=softfp -mfpu=neon -O2 -nostdlib -fno-stack-protector -fuse-ld=lld'
+    SHLIB32=\"\$CC32 -fPIC -shared -Wl,--allow-shlib-undefined\"
+    \$SHLIB32 -Wl,-soname,liblog.so       -o /mnt/work/android/lib/liblog.so       /mnt/guest/liblog.c       -L/mnt/work/android/lib -lc
+    \$SHLIB32 -Wl,-soname,libandroid.so   -o /mnt/work/android/lib/libandroid.so   /mnt/guest/libandroid.c   -L/mnt/work/android/lib -lc
+    \$SHLIB32 -Wl,-soname,libGLESv2.so    -o /mnt/work/android/lib/libGLESv2.so    /mnt/guest/libGLESv2.c    -L/mnt/work/android/lib -lc
+    \$SHLIB32 -Wl,-soname,libGLESv1_CM.so -o /mnt/work/android/lib/libGLESv1_CM.so /mnt/guest/libGLESv1_CM.c -L/mnt/work/android/lib -lc -ldl -lm
+    \$SHLIB32 -Wl,-soname,libEGL.so       -o /mnt/work/android/lib/libEGL.so       /mnt/guest/libEGL.c       -L/mnt/work/android/lib -lc -ldl
+    $HOST_BUILD_CMD
+    ls -lh /mnt/work/android/bin/qemu-arm /mnt/work/android/bin/$HOST_BIN /mnt/work/android/lib/lib*.so
+  "
+  if [ "$SAVE_ARM32_CACHE" = "1" ] && ls "$WORK_DIR/apkcache-arm32/"*.apk >/dev/null 2>&1; then
+    mkdir -p "$BUILD_ROOT/apkcache-arm32"
+    cp "$WORK_DIR/apkcache-arm32/"*.apk "$BUILD_ROOT/apkcache-arm32/"
+    find "$BUILD_ROOT/apkcache-arm32" -name '._*' -delete
+  fi
+  rm -rf "$WORK_DIR/apkcache-arm32"
 else
 APK_CACHE_ARG=""
 if [ -d "$BUILD_ROOT/apkcache" ] && ls "$BUILD_ROOT/apkcache/"*.apk >/dev/null 2>&1; then

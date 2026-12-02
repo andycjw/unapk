@@ -1,0 +1,15 @@
+{
+  "id": "angry-birds",
+  "name": "Angry Birds Classic 1.6.3",
+  "package": "com.rovio.angrybirds",
+  "version": "1.6.3",
+  "versionCode": 1630,
+  "width": 854,
+  "height": 480,
+  "memoryMiB": 768,
+  "saveDbName": "unapk-angry-birds-v1",
+  "saveSizeMiB": 32,
+  "abi": "armeabi-v7a",
+  "hostBin": "ka3d_host",
+  "guestEnv": "UNAPK_LIB=libangrybirds.so"
+}

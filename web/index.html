@@ -319,6 +319,7 @@ const tapl = params.get("tapl") || "";
 
 // ---- WebGL2 context + extensions ----
 const gl = cv.getContext("webgl2", {
+  alpha: false,
   antialias: !isMobileDevice,
   depth: true,
   stencil: true,
@@ -927,25 +928,67 @@ async function handleAudioConn(conn) {
   let buf = new Uint8Array(32768);
   let bufLen = 0;
   let dv = new DataView(buf.buffer);
-  const BATCH_FRAMES = 2048; // ~42.7ms @ 48kHz (4x fewer AudioBufferSourceNodes/sec on mobile)
+  const MAX_BATCH = 2048;
+  let batchTarget = MAX_BATCH;
   let batchCh = 0, batchRate = 0, batchPos = 0, batchData = null;
+  let rsHist = null, rsPos = 1.0;
   const flushBatch = () => {
     if (!batchData || batchPos <= 0) return;
     const ac = audioCtx || ensureAudioContext(batchRate);
     if (!pageHidden && ac && ac.state === "running" && audioGain) {
-      const ab = ac.createBuffer(batchCh, batchPos, batchRate);
-      for (let c = 0; c < batchCh; c++) {
-        ab.copyToChannel(batchPos === BATCH_FRAMES ? batchData[c] : batchData[c].subarray(0, batchPos), c);
+      let ab;
+      if (ac.sampleRate === batchRate) {
+        ab = ac.createBuffer(batchCh, batchPos, batchRate);
+        for (let c = 0; c < batchCh; c++) {
+          ab.copyToChannel(batchPos === batchData[c].length ? batchData[c] : batchData[c].subarray(0, batchPos), c);
+        }
+      } else {
+        // Continuous 4-point Catmull-Rom resampling into ac.sampleRate so
+        // AudioBufferSourceNode runs 1:1 with zero boundary clicks or aliasing.
+        const n = batchPos;
+        const step = batchRate / ac.sampleRate;
+        const maxOut = Math.ceil((n + 1 - rsPos) / step) + 2;
+        const outBufs = Array.from({ length: batchCh }, () => new Float32Array(maxOut));
+        let outLen = 0;
+        let nextPos = rsPos;
+        for (let c = 0; c < batchCh; c++) {
+          const h = rsHist[c];
+          const src = batchData[c];
+          const out = outBufs[c];
+          let p = rsPos, k = 0;
+          const samp = (idx) => (idx < 3 ? h[idx] : src[idx - 3]);
+          while (p < n + 1) {
+            const i = p | 0;
+            const f = p - i;
+            const y0 = samp(i - 1), y1 = samp(i), y2 = samp(i + 1), y3 = samp(i + 2);
+            const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+            const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+            const a2 = -0.5 * y0 + 0.5 * y2;
+            const s = ((a0 * f + a1) * f + a2) * f + y1;
+            out[k++] = s > 1 ? 1 : s < -1 ? -1 : s;
+            p += step;
+          }
+          outLen = k;
+          nextPos = p - n;
+          h[0] = samp(n); h[1] = samp(n + 1); h[2] = samp(n + 2);
+        }
+        rsPos = nextPos;
+        if (outLen > 0) {
+          ab = ac.createBuffer(batchCh, outLen, ac.sampleRate);
+          for (let c = 0; c < batchCh; c++) ab.copyToChannel(outBufs[c].subarray(0, outLen), c);
+        }
       }
-      const src = ac.createBufferSource();
-      src.buffer = ab;
-      src.connect(audioGain);
-      const now = ac.currentTime;
-      if (nextAudioTime < now + 0.02 || nextAudioTime > now + 0.35) {
-        nextAudioTime = now + 0.06;
+      if (ab) {
+        const src = ac.createBufferSource();
+        src.buffer = ab;
+        src.connect(audioGain);
+        const now = ac.currentTime;
+        if (nextAudioTime < now + 0.005 || nextAudioTime > now + 0.35) {
+          nextAudioTime = now + 0.06;
+        }
+        src.start(nextAudioTime);
+        nextAudioTime += ab.duration;
       }
-      src.start(nextAudioTime);
-      nextAudioTime += batchPos / batchRate;
     }
     batchPos = 0;
   };
@@ -991,7 +1034,10 @@ async function handleAudioConn(conn) {
           flushBatch();
           batchCh = ch;
           batchRate = rate;
-          batchData = Array.from({ length: ch }, () => new Float32Array(BATCH_FRAMES));
+          batchTarget = rate <= 24000 ? 1024 : MAX_BATCH;
+          batchData = Array.from({ length: ch }, () => new Float32Array(batchTarget));
+          rsHist = Array.from({ length: ch }, () => new Float32Array(3));
+          rsPos = 1.0;
         }
 
         let peak = 0;
@@ -1006,7 +1052,7 @@ async function handleAudioConn(conn) {
               const a = s < 0 ? -s : s;
               if (a > peak) peak = a;
             }
-            if (++batchPos >= BATCH_FRAMES) flushBatch();
+            if (++batchPos >= batchTarget) flushBatch();
           }
         } else if (bits === 32) {
           const aoff = buf.byteOffset + pcmOff;
@@ -1019,7 +1065,7 @@ async function handleAudioConn(conn) {
               const a = s < 0 ? -s : s;
               if (a > peak) peak = a;
             }
-            if (++batchPos >= BATCH_FRAMES) flushBatch();
+            if (++batchPos >= batchTarget) flushBatch();
           }
         }
         if (peak > 0.0005) audioStats.nonZeroChunks++;
@@ -1670,11 +1716,12 @@ try {
       ]
     : [];
 
-  const envParts = [
+  const hostBin = profile.hostBin || "unity_host";
+  const abi = profile.abi || "arm64-v8a";
+  const commonEnv = [
     "UNAPK_GLES_VSOCK=1",
     "UNAPK_INPUT_VSOCK=1",
     "UNAPK_AUDIO_VSOCK=1",
-    "UNAPK_NET_VSOCK=1",
     `UNAPK_PKG='${pkg}'`,
     `UNAPK_VER='${ver}'`,
     `UNAPK_VER_CODE=${verCode}`,
@@ -1685,32 +1732,29 @@ try {
     audioRate ? `UNAPK_ARATE=${audioRate}` : "",
     profile.guestEnv || "",
     extraEnv || "",
-    profile.tbProbe ? "UNAPK_TB_PROBE=1" : "",
-    enableUiDiag ? "UNAPK_UIDIAG=1" : "",
-    `NFRAMES=${frames}`,
-    tapl ? `TAPL='${tapl}'` : "",
-    "LD_LIBRARY_PATH=/mnt/work/android/lib64:/mnt/work/app/lib",
-    "LD_PRELOAD=/mnt/work/android/lib64/libnet_vsock.so",
-  ].filter(Boolean).join(" ");
-
-  const hostBin = profile.hostBin || "unity_host";
-  const dexEnvParts = [
-    "UNAPK_GLES_VSOCK=1",
-    "UNAPK_INPUT_VSOCK=1",
-    "UNAPK_AUDIO_VSOCK=1",
-    `UNAPK_PKG='${pkg}'`,
-    `UNAPK_VER='${ver}'`,
-    `UNAPK_W=${dispW}`,
-    `UNAPK_H=${dispH}`,
-    `UNAPK_FPS=${Number.isFinite(targetFps) ? targetFps : 60}`,
-    `UNAPK_ACTIVITY='${profile.mainActivity || ""}'`,
-    profile.guestEnv || "",
-    extraEnv || "",
-    "LD_LIBRARY_PATH=/mnt/work/jvm/lib:/mnt/work/app/lib",
-  ].filter(Boolean).join(" ");
+  ];
   const launchCmd = hostBin === "dex_host"
-    ? `${dexEnvParts} /mnt/work/jvm/jre/bin/java -Xmx128m -XX:TieredStopAtLevel=1 -Djava.library.path=/mnt/work/app/lib:/mnt/work/jvm/lib -cp /mnt/work/app/android-shim.jar:/mnt/work/app/profile-stubs.jar:/mnt/work/app/classes.jar unapk.UnapkDexMain`
-    : `${envParts} /mnt/work/android/bin/linker64 /mnt/work/android/bin/${hostBin}`;
+    ? [
+        ...commonEnv,
+        `UNAPK_ACTIVITY='${profile.mainActivity || ""}'`,
+        "LD_LIBRARY_PATH=/mnt/work/jvm/lib:/mnt/work/app/lib",
+      ].filter(Boolean).join(" ")
+      + " /mnt/work/jvm/jre/bin/java -Xmx128m -XX:TieredStopAtLevel=1 -Djava.library.path=/mnt/work/app/lib:/mnt/work/jvm/lib -cp /mnt/work/app/android-shim.jar:/mnt/work/app/profile-stubs.jar:/mnt/work/app/classes.jar unapk.UnapkDexMain"
+    : abi === "armeabi-v7a"
+      ? "mkdir -p /system/bin && ln -sf /mnt/work/android/bin/linker /system/bin/linker && "
+        + commonEnv.filter(Boolean).join(" ")
+        + ` /mnt/work/android/bin/qemu-arm -E LD_LIBRARY_PATH=/mnt/work/android/lib:/mnt/work/app/lib /mnt/work/android/bin/${hostBin}`
+      : [
+          ...commonEnv,
+          "UNAPK_NET_VSOCK=1",
+          profile.tbProbe ? "UNAPK_TB_PROBE=1" : "",
+          enableUiDiag ? "UNAPK_UIDIAG=1" : "",
+          `NFRAMES=${frames}`,
+          tapl ? `TAPL='${tapl}'` : "",
+          "LD_LIBRARY_PATH=/mnt/work/android/lib64:/mnt/work/app/lib",
+          "LD_PRELOAD=/mnt/work/android/lib64/libnet_vsock.so",
+        ].filter(Boolean).join(" ")
+        + ` /mnt/work/android/bin/linker64 /mnt/work/android/bin/${hostBin}`;
 
   const guestCmd = [
     "set -e",

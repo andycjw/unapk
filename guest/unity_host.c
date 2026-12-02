@@ -3223,8 +3223,8 @@ static void *looper_thread_fn(void *arg) {
             if (next_vsync_ms <= 0.0 || now - next_vsync_ms > 100.0) next_vsync_ms = now + period;
             else next_vsync_ms += period;
             if (next_vsync_ms > now) {
-                /* same wake-overshoot fix as the frame pacer: sleep early, spin the rest */
-                double spin = g_pace_spin_ms;
+                /* same wake-overshoot fix as the frame pacer; skip spin when uncapped (fps=0) */
+                double spin = (g_target_fps > 0) ? g_pace_spin_ms : 0.0;
                 if (spin > 0.0) {
                     if (next_vsync_ms - now > spin) sleep_abs_ms(next_vsync_ms - spin);
                     while (now_ms() < next_vsync_ms) {}
@@ -3702,7 +3702,9 @@ int main(int argc, char **argv, char **envp) {
             if (!has) break;
             wv_deliver(mmsg);
         }
+        static double next_frame_ms = 0.0;
         if (g_paused) {
+            next_frame_ms = 0.0;
             usleep(50000);
             if (nframes > 0) i--;
             continue;
@@ -3780,23 +3782,26 @@ int main(int argc, char **argv, char **envp) {
             last_draws = draws;
             last_swaps = swaps;
         }
-        if (nframes <= 0 && swaps > 10) {
-            double fms = now_ms() - ft0;
-            /* fps=0: no pacing — free-run at render speed */
-            double budget = (g_target_fps > 0) ? (1000.0 / (double)g_target_fps - 0.5) : 0.0;
-            if (g_target_fps > 0 && budget < 7.0) budget = 7.0;
-            if (fms < budget) {
-                /* clock_nanosleep(ABSTIME) overshoots its deadline ~2-3ms under
-                 * unkernel — on desktop sleep early and spin the remainder so the
-                 * frame period lands on target; on mobile UNAPK_SPIN_MS=0 sleeps
-                 * without burning CPU/battery. */
-                double target = ft0 + budget;
+        if (nframes <= 0 && swaps > 10 && g_target_fps > 0) {
+            /* Advance on a fixed phase grid so constant clock_nanosleep wake
+             * overshoot (~2-3ms under unkernel) becomes a constant phase offset
+             * instead of per-frame drift — keeps 60.0fps average even with
+             * UNAPK_SPIN_MS=0. Reset after a hitch/pause to avoid burst catch-up. */
+            double period = 1000.0 / (double)g_target_fps;
+            if (period < 7.5) period = 7.5;
+            double now = now_ms();
+            if (next_frame_ms <= 0.0 || now - next_frame_ms > period * 1.5) {
+                next_frame_ms = (ft0 + period > now) ? (ft0 + period) : now;
+            } else {
+                next_frame_ms += period;
+            }
+            if (next_frame_ms > now) {
                 double spin = g_pace_spin_ms;
                 if (spin > 0.0) {
-                    if (fms < budget - spin) sleep_abs_ms(target - spin);
-                    while (now_ms() < target) {}
+                    if (next_frame_ms - now > spin) sleep_abs_ms(next_frame_ms - spin);
+                    while (now_ms() < next_frame_ms) {}
                 } else {
-                    sleep_abs_ms(target);
+                    sleep_abs_ms(next_frame_ms);
                 }
             }
         } else if (nframes > 0) {

@@ -3,8 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="${1:-terra-battle}"
-APK_PATH="${2:-}"
-shift $(( $# >= 2 ? 2 : $# )) || true
+if [ $# -ge 1 ]; then shift; fi
+APK_PATH=""
+SHIMS_ONLY=0
 
 BUILD_ROOT="${UNAPK_BUILD_ROOT:-$ROOT/build}"
 SYSIMG="${ANDROID_SYSIMG:-}"
@@ -17,7 +18,11 @@ while [ $# -gt 0 ]; do
     --bionic-dir)     BIONIC_DIR="$2"; shift 2 ;;
     --ca-der)         CA_DER="$2"; shift 2 ;;
     --build-root)     BUILD_ROOT="$2"; shift 2 ;;
-    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    --shims-only)     SHIMS_ONLY=1; shift ;;
+    --*) echo "Unknown arg: $1" >&2; exit 2 ;;
+    *)
+      if [ -n "$APK_PATH" ]; then echo "Unexpected extra positional arg: $1" >&2; exit 2; fi
+      APK_PATH="$1"; shift ;;
   esac
 done
 
@@ -27,8 +32,9 @@ if [ ! -f "$PROFILE_DIR/profile.json" ]; then
   exit 1
 fi
 
-if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
-  echo "Usage: $0 <profile> <path/to/app.apk> [--android-sysimg <system.img> | --bionic-dir <dir>] [--build-root <dir>]" >&2
+if [ "$SHIMS_ONLY" != "1" ] && { [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; }; then
+  echo "Usage: $0 <profile> <path/to/app.apk> [--android-sysimg <system.img> | --bionic-dir <dir>] [--build-root <dir>] [--ca-der <path>]" >&2
+  echo "       $0 <profile> --shims-only [--build-root <dir>] [--ca-der <path>]  # recompile guest shims + repack work.erofs only" >&2
   exit 1
 fi
 
@@ -36,6 +42,25 @@ BUILD_DIR="$BUILD_ROOT/$PROFILE"
 WORK_DIR="$BUILD_DIR/work"
 HOST_BIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("hostBin","unity_host"))' "$PROFILE_DIR/profile.json")"
 ABI="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("abi","arm64-v8a"))' "$PROFILE_DIR/profile.json")"
+
+if [ "$SHIMS_ONLY" = "1" ]; then
+  SHIMS_MISSING=""
+  [ -d "$WORK_DIR/app" ] || SHIMS_MISSING=" $WORK_DIR/app"
+  if [ "$HOST_BIN" = "dex_host" ]; then
+    [ -f "$WORK_DIR/app/classes.jar" ] || SHIMS_MISSING="$SHIMS_MISSING $WORK_DIR/app/classes.jar"
+    [ -f "$WORK_DIR/jvm/jre/bin/java" ] || SHIMS_MISSING="$SHIMS_MISSING $WORK_DIR/jvm/jre/bin/java"
+  elif [ "$ABI" = "armeabi-v7a" ]; then
+    [ -f "$WORK_DIR/android/bin/linker" ] || SHIMS_MISSING="$SHIMS_MISSING $WORK_DIR/android/bin/linker"
+  else
+    [ -f "$WORK_DIR/android/bin/linker64" ] || SHIMS_MISSING="$SHIMS_MISSING $WORK_DIR/android/bin/linker64"
+  fi
+  if [ -n "$SHIMS_MISSING" ]; then
+    echo "ERROR: --shims-only requires a completed prior full setup; missing:$SHIMS_MISSING" >&2
+    echo "Run a full setup first: $0 $PROFILE <path/to/app.apk>" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$BUILD_ROOT" "$WORK_DIR/android/bin" "$WORK_DIR/android/lib64" "$WORK_DIR/android/lib" "$WORK_DIR/app/lib" "$WORK_DIR/app/apk_assets"
 
 echo "=== [1/6] Installing unkernel npm package ==="
@@ -55,6 +80,10 @@ if [ ! -f "$ALPINE_EROFS" ]; then
   ' "$ALPINE_EROFS")
 fi
 
+if [ "$SHIMS_ONLY" = "1" ]; then
+  echo "=== [3/6] Extracting Android Bionic runtime — skipped (--shims-only) ==="
+  echo "=== [4/6] Extracting APK/XAPK — skipped (--shims-only) ==="
+else
 echo "=== [3/6] Extracting Android Bionic runtime (abi=$ABI) ==="
 if [ "$HOST_BIN" = "dex_host" ]; then
   echo "  Skipping Bionic extraction (dex_host uses bundled Alpine JVM)"
@@ -335,6 +364,7 @@ with zipfile.ZipFile(pkg_path, "r") as z:
         if host_bin == "unity_host" or has_unity:
             stage_stripped_apk(z, os.path.join(app_dir, "app.apk"))
 PY
+fi
 
 prepare_apk_cache() {
   local cache_name="$1"
@@ -371,13 +401,15 @@ save_apk_cache() {
 
 echo "=== [5/6] Compiling guest shims inside unkernel (host=$HOST_BIN) ==="
 if [ "$HOST_BIN" = "dex_host" ]; then
-  mkdir -p "$BUILD_ROOT/tools" "$WORK_DIR/jvm/lib"
-  D2J_ZIP="$BUILD_ROOT/tools/dex-tools-v2.4.zip"
-  if [ ! -f "$D2J_ZIP" ]; then
-    echo "  Downloading dex2jar (dex-tools-v2.4.zip)..."
-    curl -fsSL -o "$D2J_ZIP" "https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip"
+  if [ "$SHIMS_ONLY" != "1" ]; then
+    mkdir -p "$BUILD_ROOT/tools" "$WORK_DIR/jvm/lib"
+    D2J_ZIP="$BUILD_ROOT/tools/dex-tools-v2.4.zip"
+    if [ ! -f "$D2J_ZIP" ]; then
+      echo "  Downloading dex2jar (dex-tools-v2.4.zip)..."
+      curl -fsSL -o "$D2J_ZIP" "https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip"
+    fi
+    cp "$D2J_ZIP" "$WORK_DIR/_dex-tools.zip"
   fi
-  cp "$D2J_ZIP" "$WORK_DIR/_dex-tools.zip"
   rm -rf "$WORK_DIR/_stubs"
   if [ -d "$PROFILE_DIR/stubs" ]; then
     cp -R "$PROFILE_DIR/stubs" "$WORK_DIR/_stubs"
@@ -409,6 +441,7 @@ if [ "$HOST_BIN" = "dex_host" ]; then
         jar cf /mnt/work/app/profile-stubs.jar -C /tmp/stub_cls .
       fi
     fi
+    if [ \"$SHIMS_ONLY\" != \"1\" ]; then
     # Convert unmodified APK classes.dex -> classes.jar via dex2jar
     rm -rf /tmp/d2j && mkdir -p /tmp/d2j
     unzip -q /mnt/work/_dex-tools.zip -d /tmp/d2j
@@ -433,6 +466,7 @@ if [ "$HOST_BIN" = "dex_host" ]; then
         [ -e \"\$f\" ] && cp -a \"\$f\" /mnt/work/jvm/lib/ || true
       done
     done
+    fi
     ls -lh /mnt/work/app/lib/lib*.so /mnt/work/app/*.jar
     du -sh /mnt/work/jvm
   "
@@ -505,12 +539,14 @@ elif [ -x "$PROFILE_DIR/prepare_ca.sh" ]; then
 fi
 
 find "$STAGE" -name '._*' -delete
-DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET=1 node "$ROOT/scripts/run_guest.mjs" '
+prepare_apk_cache apkcache-erofs "erofs-utils" 1
+DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/run_guest.mjs" "
   set -e
-  apk add --no-cache -X https://dl-cdn.alpinelinux.org/alpine/v3.24/community erofs-utils >/dev/null
+  $APK_CACHE_ARG
   mkfs.erofs -T0 /mnt/work/work.erofs.new /mnt/work/_stage
   ls -lh /mnt/work/work.erofs.new
-'
+"
+save_apk_cache apkcache-erofs
 mv "$WORK_DIR/work.erofs.new" "$BUILD_DIR/work.erofs"
 rm -rf "$STAGE"
 

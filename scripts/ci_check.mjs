@@ -5,7 +5,8 @@
 // 3. Live Chrome/CDP boot + audio + steady-state uncapped FPS benchmark (fps=0, cpus=2)
 //
 // Usage:
-//   node scripts/ci_check.mjs [--min-fps 90] [--cpus 2] [--skip-browser]
+//   node scripts/ci_check.mjs [--profile terra-battle] [--min-fps 90] [--cpus 2] [--skip-browser]
+// Default min-fps is per-profile (terra-battle 90, sonic-cd/flappy-bird 50, angry-birds 30) unless --min-fps is passed.
 // Uses existing Chrome CDP on :9222 if available (in a temporary tab it closes on exit),
 // or launches headless Chrome on an ephemeral debug port. Never touches :5299 or open user tabs.
 
@@ -24,9 +25,24 @@ function getArg(name, def) {
   return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
 }
 const SKIP_BROWSER = args.includes("--skip-browser");
-const MIN_FPS = Number(getArg("--min-fps", "90"));
-const CPUS = Number(getArg("--cpus", "2"));
 const PROFILE = getArg("--profile", process.env.UNAPK_PROFILE || "terra-battle");
+// Per-profile bench behavior:
+//  fdbg: "unity"/"ka3d" — which [fdbg] format the host emits; null — no [fdbg], measure FPS via frame deltas
+//  warmupTitle450: terra-battle title asset warmup (frame >= titleFrame + 450); otherwise warmup ends at frame >= 180
+//  waitForAudio: also require non-zero PCM before warmup ends (angry-birds runs a silent splash at high fps before the title screen)
+//  audioNz: require non-zero PCM chunks (flappy-bird only plays SFX on tap)
+//  defaultCpus: vCPU count when --cpus is not explicitly passed
+const PROFILE_BENCH = {
+  "terra-battle": { fdbg: "unity", warmupTitle450: true, audioNz: true, minFps: 90, defaultCpus: 2 },
+  "sonic-cd": { fdbg: null, warmupTitle450: false, audioNz: true, minFps: 50, defaultCpus: 2 },
+  "flappy-bird": { fdbg: null, warmupTitle450: false, audioNz: false, minFps: 50, defaultCpus: 2 },
+  "angry-birds": { fdbg: "ka3d", warmupTitle450: false, waitForAudio: true, audioNz: true, minFps: 30, defaultCpus: 4 },
+};
+const BENCH = PROFILE_BENCH[PROFILE] || { fdbg: null, warmupTitle450: false, audioNz: true, minFps: 30, defaultCpus: 2 };
+const minFpsArg = getArg("--min-fps", null);
+const MIN_FPS = Number(minFpsArg != null ? minFpsArg : BENCH.minFps);
+const cpusArg = getArg("--cpus", null);
+const CPUS = Number(cpusArg != null ? cpusArg : BENCH.defaultCpus);
 const BUILD_ROOT = process.env.UNAPK_BUILD_ROOT || (fs.existsSync("/Volumes/Crucial X9/Blocky/unapk-build")
   ? "/Volumes/Crucial X9/Blocky/unapk-build"
   : path.join(ROOT, "build"));
@@ -52,11 +68,16 @@ async function freePort() {
 
 // ---- 1. Static syntax checks ----
 function runSyntaxChecks() {
-  try {
-    execFileSync(process.execPath, ["--check", path.join(ROOT, "web/server.mjs")], { stdio: "pipe" });
-    check(true, "syntax: web/server.mjs");
-  } catch (e) {
-    check(false, "syntax: web/server.mjs", String(e.stderr || e));
+  const mjsFiles = fs.readdirSync(path.join(ROOT, "web"))
+    .filter((f) => f.endsWith(".mjs") && !f.startsWith("._"))
+    .sort();
+  for (const f of mjsFiles) {
+    try {
+      execFileSync(process.execPath, ["--check", path.join(ROOT, "web", f)], { stdio: "pipe" });
+      check(true, `syntax: web/${f}`);
+    } catch (e) {
+      check(false, `syntax: web/${f}`, String(e.stderr || e));
+    }
   }
 
   try {
@@ -88,13 +109,18 @@ async function runWvSecurityChecks(port) {
     const corp = r.headers.get("cross-origin-resource-policy");
     check(r.status === want && corp === "cross-origin", `/wv ${label}`, `status=${r.status} corp=${corp}`);
   }
-  const assetRes = await fetch(`${base}/wv?u=${encodeURIComponent("file:///android_asset/index.html")}`);
-  const assetText = await assetRes.text();
-  check(
-    assetRes.status === 200 && assetText.includes("unapkWvCmd") && assetRes.headers.get("cross-origin-resource-policy") === "cross-origin",
-    "/wv serve android_asset/index.html with postMessage shim",
-    `status=${assetRes.status}`
-  );
+  const assetIndexPath = path.join(BUILD_ROOT, PROFILE, "work", "app", "apk_assets", "assets", "index.html");
+  if (fs.existsSync(assetIndexPath)) {
+    const assetRes = await fetch(`${base}/wv?u=${encodeURIComponent("file:///android_asset/index.html")}`);
+    const assetText = await assetRes.text();
+    check(
+      assetRes.status === 200 && assetText.includes("unapkWvCmd") && assetRes.headers.get("cross-origin-resource-policy") === "cross-origin",
+      "/wv serve android_asset/index.html with postMessage shim",
+      `status=${assetRes.status}`
+    );
+  } else {
+    console.log(`[skip] /wv android_asset/index.html — ${PROFILE} APK has no assets/index.html`);
+  }
 }
 
 // ---- 3. Live boot + audio + FPS benchmark via CDP ----
@@ -138,17 +164,35 @@ async function findOrLaunchChrome() {
 }
 
 function parseFdbg(line) {
-  const m = /\[fdbg\] n=(\d+) render=([\d.]+)\/([\d.]+)ms lag=([-\d.]+)\/([-\d.]+)ms period=([\d.]+)ms over17=(\d+)/.exec(line);
-  if (!m) return null;
-  return {
-    n: Number(m[1]),
-    renderMs: Number(m[2]),
-    renderMaxMs: Number(m[3]),
-    lagMs: Number(m[4]),
-    periodMs: Number(m[6]),
-    over17: Number(m[7]),
-    fps: 1000 / Number(m[6]),
-  };
+  // unity_host: [fdbg] n=300 render=12.34/60.1ms lag=0.12/3.4ms period=16.20ms over17=42
+  let m = /\[fdbg\] n=(\d+) render=([\d.]+)\/([\d.]+)ms lag=([-\d.]+)\/([-\d.]+)ms period=([\d.]+)ms over17=(\d+)/.exec(line);
+  if (m) {
+    return {
+      kind: "unity",
+      n: Number(m[1]),
+      renderMs: Number(m[2]),
+      renderMaxMs: Number(m[3]),
+      periodMs: Number(m[6]),
+      over17: Number(m[7]),
+      fps: 1000 / Number(m[6]),
+    };
+  }
+  // ka3d_host: [fdbg] n=120 upd=8.34/22.1ms swap=0.42ms per=16.20ms over17=12 nobjs=345
+  m = /\[fdbg\] n=(\d+) upd=([\d.]+)\/([\d.]+)ms swap=([\d.]+)ms per=([\d.]+)ms over17=(\d+) nobjs=(\d+)/.exec(line);
+  if (m) {
+    const updMs = Number(m[2]);
+    const swapMs = Number(m[4]);
+    return {
+      kind: "ka3d",
+      n: Number(m[1]),
+      renderMs: updMs + swapMs,
+      renderMaxMs: Number(m[3]),
+      periodMs: Number(m[5]),
+      over17: Number(m[6]),
+      fps: 1000 / Number(m[5]),
+    };
+  }
+  return null;
 }
 
 async function runBrowserBench(serverPort) {
@@ -179,6 +223,8 @@ async function runBrowserBench(serverPort) {
 
     let titleFrame = -1;
     let steadyStartFdbg = -1;
+    let measureStart = null;
+    let measureEnd = null;
     const seenFdbg = [];
     const seenSet = new Set();
     let lastSnap = null;
@@ -206,38 +252,70 @@ async function runBrowserBench(serverPort) {
         titleFrame = snap.frame;
         console.log(`[bench] reached title (gstate=1) at ${((Date.now() - t0) / 1000).toFixed(1)}s frame=${titleFrame}`);
       }
-      // Wait for title asset download/warmup to settle (frame >= titleFrame + 450)
-      if (titleFrame >= 0 && steadyStartFdbg < 0 && snap.frame >= titleFrame + 450) {
+      // terra-battle waits for title asset download/warmup to settle (frame >= titleFrame + 450);
+      // other profiles just need the loop settled past frame 180; waitForAudio profiles additionally
+      // hold off until real BGM PCM arrives (angry-birds boots a silent splash at high fps first)
+      const warmupDone = titleFrame >= 0 &&
+        (BENCH.warmupTitle450 ? snap.frame >= titleFrame + 450 : snap.frame >= 180) &&
+        (!BENCH.waitForAudio || (snap.audioStats?.nonZeroChunks || 0) > 0);
+      if (warmupDone && steadyStartFdbg < 0) {
         steadyStartFdbg = seenFdbg.length;
-        console.log(`[bench] warmup complete at frame=${snap.frame}, collecting 3 steady [fdbg] buckets (900 frames)...`);
+        measureStart = { frame: snap.frame, t: Date.now() };
+        console.log(BENCH.fdbg
+          ? `[bench] warmup complete at frame=${snap.frame}, collecting 3 steady [fdbg] buckets...`
+          : `[bench] warmup complete at frame=${snap.frame}, measuring frame-delta FPS over 180 frames...`);
       }
-      if (steadyStartFdbg >= 0 && seenFdbg.length >= steadyStartFdbg + 3) {
-        break;
+      if (steadyStartFdbg >= 0) {
+        if (BENCH.fdbg) {
+          if (seenFdbg.length >= steadyStartFdbg + 3) break;
+        } else if (snap.frame >= measureStart.frame + 180) {
+          measureEnd = { frame: snap.frame, t: Date.now() };
+          break;
+        }
       }
     }
 
-    check(lastSnap && lastSnap.gtype === 1, "boot: reached title screen (gstate=1)", `gstate=${lastSnap?.gtype}`);
+    check(lastSnap && lastSnap.gtype === 1, "boot: reached game loop (gstate=1)", `gstate=${lastSnap?.gtype}`);
     check(lastSnap?.glStats?.exceptions === 0 && lastSnap?.glStats?.progsFail === 0,
       "gl: zero errors & shader failures",
       `glErr=${lastSnap?.glStats?.exceptions} progsFail=${lastSnap?.glStats?.progsFail}`);
-    check((lastSnap?.audioStats?.nonZeroChunks || 0) > 0,
-      "audio: non-zero PCM chunks received",
-      `chunks=${lastSnap?.audioStats?.chunks} nz=${lastSnap?.audioStats?.nonZeroChunks}`);
+    if (BENCH.audioNz) {
+      check((lastSnap?.audioStats?.nonZeroChunks || 0) > 0,
+        "audio: non-zero PCM chunks received",
+        `chunks=${lastSnap?.audioStats?.chunks} nz=${lastSnap?.audioStats?.nonZeroChunks}`);
+    }
+    if (!BENCH.fdbg) {
+      check((lastSnap?.frame || 0) >= 180, "frames: advanced past 180", `frame=${lastSnap?.frame}`);
+    }
 
-    const steadyLines = steadyStartFdbg >= 0 ? seenFdbg.slice(steadyStartFdbg, steadyStartFdbg + 3) : [];
-    const parsed = steadyLines.map(parseFdbg).filter(Boolean);
-    for (const l of steadyLines) console.log("  " + l);
-    if (parsed.length > 0) {
-      const avgRender = parsed.reduce((s, x) => s + x.renderMs, 0) / parsed.length;
-      const avgPeriod = parsed.reduce((s, x) => s + x.periodMs, 0) / parsed.length;
-      const avgFps = 1000 / avgPeriod;
-      const outerOverhead = avgPeriod - avgRender;
-      check(avgFps >= MIN_FPS, `perf: steady uncapped FPS >= ${MIN_FPS} (cpus=${CPUS})`,
-        `fps=${avgFps.toFixed(1)} render=${avgRender.toFixed(2)}ms period=${avgPeriod.toFixed(2)}ms`);
-      check(outerOverhead <= 0.5, "perf: outer loop overhead <= 0.5ms at fps=0",
-        `overhead=${outerOverhead.toFixed(3)}ms`);
+    if (BENCH.fdbg) {
+      const steadyLines = steadyStartFdbg >= 0 ? seenFdbg.slice(steadyStartFdbg, steadyStartFdbg + 3) : [];
+      const parsed = steadyLines.map(parseFdbg).filter(Boolean);
+      for (const l of steadyLines) console.log("  " + l);
+      if (parsed.length > 0) {
+        const avgRender = parsed.reduce((s, x) => s + x.renderMs, 0) / parsed.length;
+        const avgPeriod = parsed.reduce((s, x) => s + x.periodMs, 0) / parsed.length;
+        const avgFps = 1000 / avgPeriod;
+        const outerOverhead = avgPeriod - avgRender;
+        check(avgFps >= MIN_FPS, `perf: steady uncapped FPS >= ${MIN_FPS} (cpus=${CPUS})`,
+          `fps=${avgFps.toFixed(1)} render=${avgRender.toFixed(2)}ms period=${avgPeriod.toFixed(2)}ms`);
+        if (BENCH.fdbg === "unity") {
+          check(outerOverhead <= 0.5, "perf: outer loop overhead <= 0.5ms at fps=0",
+            `overhead=${outerOverhead.toFixed(3)}ms`);
+        } else {
+          console.log(`  [bench] outer loop overhead (informational): ${outerOverhead.toFixed(3)}ms`);
+        }
+      } else {
+        check(false, "perf: collected steady [fdbg] buckets", `got ${parsed.length}`);
+      }
+    } else if (measureEnd && measureStart) {
+      const dtSec = (measureEnd.t - measureStart.t) / 1000;
+      const frames = measureEnd.frame - measureStart.frame;
+      const fps = frames / dtSec;
+      check(fps >= MIN_FPS, `perf: measured uncapped FPS >= ${MIN_FPS} (cpus=${CPUS})`,
+        `fps=${fps.toFixed(1)} over ${dtSec.toFixed(1)}s (${frames} frames)`);
     } else {
-      check(false, "perf: collected steady [fdbg] buckets", `got ${parsed.length}`);
+      check(false, "perf: frame-delta measurement completed", "timed out before 180 frames past warmup");
     }
   } finally {
     try { ws.close(); } catch {}

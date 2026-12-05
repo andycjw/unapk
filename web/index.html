@@ -342,6 +342,7 @@ for (const n of [
 const glObjs = { tex: new Map(), buf: new Map(), prog: new Map(), sh: new Map(), loc: new Map(), fb: new Map(), rb: new Map(), vao: new Map() };
 const bufShadow = new Map();
 const locName = new Map();
+const progLocs = new Map(); // progId -> Set<locId>, for stale uniform-location cleanup on DEL_PROG
 const fbColorTex = new Map();
 const unitTex = new Array(16).fill(0);
 let actUnit = 0, curFb = 0, curTex2d = 0, curAB = 0, curEB = 0;
@@ -455,7 +456,13 @@ function glDispatch(op, x, fv, pay) {
     case 15: gl.attachShader(glObjs.prog.get(x[0]), glObjs.sh.get(x[1])); return; // ATTACH_SHADER
     case 16: gl.detachShader(glObjs.prog.get(x[0]), glObjs.sh.get(x[1])); return; // DETACH_SHADER
     case 17: gl.deleteShader(glObjs.sh.get(x[0])); glObjs.sh.delete(x[0]); return; // DEL_SHADER
-    case 18: gl.deleteProgram(glObjs.prog.get(x[0])); glObjs.prog.delete(x[0]); return; // DEL_PROG
+    case 18: { // DEL_PROG
+      gl.deleteProgram(glObjs.prog.get(x[0]));
+      glObjs.prog.delete(x[0]);
+      const ls = progLocs.get(x[0]);
+      if (ls) { for (const lid of ls) { glObjs.loc.delete(lid); locName.delete(lid); } progLocs.delete(x[0]); }
+      return;
+    }
     case 19: { // LINK_PROG
       const p = glObjs.prog.get(x[0]);
       gl.linkProgram(p);
@@ -471,6 +478,9 @@ function glDispatch(op, x, fv, pay) {
       const l = (prog && name) ? gl.getUniformLocation(prog, name) : null;
       glObjs.loc.set(x[1], l);
       locName.set(x[1], `${x[0]}:${name}`);
+      let ls = progLocs.get(x[0]);
+      if (!ls) { ls = new Set(); progLocs.set(x[0], ls); }
+      ls.add(x[1]);
       return;
     }
     case 23: // BIND_TEX

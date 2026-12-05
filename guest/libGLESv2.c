@@ -44,7 +44,21 @@ static uint64_t next_id = 16;
 static uint64_t stat_draws = 0;
 static uint64_t stat_tex = 0;
 static uint64_t stat_progs = 0;
-static uint8_t map_scratch[4 << 20];
+static uint8_t *map_scratch = NULL;
+#define MAP_SCRATCH_SZ ((size_t)4 << 20)
+
+/* Lazily allocate the 4 MiB map scratch on first use; CAS so concurrent
+ * first-use on two threads leaks nothing. Returns NULL on malloc failure. */
+static uint8_t *get_map_scratch(void) {
+    uint8_t *p = (uint8_t *)__atomic_load_n(&map_scratch, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    uint8_t *n = (uint8_t *)malloc(MAP_SCRATCH_SZ);
+    if (!n) return NULL;
+    uint8_t *expected = NULL;
+    if (__atomic_compare_exchange_n(&map_scratch, &expected, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return n;
+    free(n);
+    return expected;
+}
 static int32_t g_unpack_align = 4;
 
 /* Mapped buffer tracking for glMapBufferRange/OES -> glBufferSubData on unmap */
@@ -291,22 +305,42 @@ static int g_nprogs = 0;
 
 static ShaderEnt *find_shader_locked(uint32_t id, int create) {
     for (int i = 0; i < g_nshaders; i++) if (g_shaders[i].id == id) return &g_shaders[i];
-    if (create && g_nshaders < MAX_SHADERS) {
-        ShaderEnt *s = &g_shaders[g_nshaders++];
-        memset(s, 0, sizeof(*s));
-        s->id = id;
-        return s;
+    if (create) {
+        for (int i = 0; i < g_nshaders; i++) {
+            if (g_shaders[i].id == 0) {
+                ShaderEnt *s = &g_shaders[i];
+                memset(s, 0, sizeof(*s));
+                s->id = id;
+                return s;
+            }
+        }
+        if (g_nshaders < MAX_SHADERS) {
+            ShaderEnt *s = &g_shaders[g_nshaders++];
+            memset(s, 0, sizeof(*s));
+            s->id = id;
+            return s;
+        }
     }
     return NULL;
 }
 
 static ProgEnt *find_prog_locked(uint32_t id, int create) {
     for (int i = 0; i < g_nprogs; i++) if (g_progs[i].id == id) return &g_progs[i];
-    if (create && g_nprogs < MAX_PROGS) {
-        ProgEnt *p = &g_progs[g_nprogs++];
-        memset(p, 0, sizeof(*p));
-        p->id = id;
-        return p;
+    if (create) {
+        for (int i = 0; i < g_nprogs; i++) {
+            if (g_progs[i].id == 0) {
+                ProgEnt *p = &g_progs[i];
+                memset(p, 0, sizeof(*p));
+                p->id = id;
+                return p;
+            }
+        }
+        if (g_nprogs < MAX_PROGS) {
+            ProgEnt *p = &g_progs[g_nprogs++];
+            memset(p, 0, sizeof(*p));
+            p->id = id;
+            return p;
+        }
     }
     return NULL;
 }
@@ -407,8 +441,9 @@ static void parse_glsl_decls(const char *src, size_t len, const char *kw, DeclEn
     }
     clean[cl] = 0;
 
-    /* Tokenize (static buffer, caller holds gl_lock) */
-    static char toks[1024][MAX_NAME];
+    /* Tokenize (heap buffer; static storage cost 128 KiB per-library BSS) */
+    char (*toks)[MAX_NAME] = (char (*)[MAX_NAME])malloc((size_t)1024 * MAX_NAME);
+    if (!toks) { free(clean); return; }
     int ntoks = 0;
     for (size_t i = 0; i < cl && ntoks < 1024; ) {
         char c = clean[i];
@@ -462,6 +497,7 @@ static void parse_glsl_decls(const char *src, size_t len, const char *kw, DeclEn
             i++;
         }
     }
+    free(toks);
 }
 
 /* ---- Texture byte size helper ---- */
@@ -679,9 +715,23 @@ void glLinkProgram(uint32_t p) {
     emit_x1(OP_LINK_PROG, p);
 }
 
-void glDeleteShader(uint32_t s) { emit_x1(OP_DEL_SHADER, s); }
+void glDeleteShader(uint32_t s) {
+    gl_lock();
+    ShaderEnt *se = find_shader_locked(s, 0);
+    if (se) {
+        if (se->src) { free(se->src); se->src = NULL; }
+        se->len = 0;
+        se->id = 0; /* slot reusable; minted ids start at 16 so 0 never collides */
+    }
+    gl_unlock();
+    emit_x1(OP_DEL_SHADER, s);
+}
 void glDeleteProgram(uint32_t p) {
     if (st_prog == p) st_prog = 0xffffffffu;
+    gl_lock();
+    ProgEnt *pe = find_prog_locked(p, 0);
+    if (pe) pe->id = 0; /* ProgEnt holds no heap pointers; slot reusable */
+    gl_unlock();
     emit_x1(OP_DEL_PROG, p);
 }
 void glUseProgram(uint32_t p) {
@@ -894,17 +944,21 @@ void glBufferSubData(uint32_t t, ssize_t off, ssize_t sz, const void *d) {
 
 void *glMapBufferRange(uint32_t target, ssize_t offset, ssize_t length, uint32_t access) {
     (void)access;
+    uint8_t *scratch = get_map_scratch();
+    if (!scratch) return NULL;
     MapState *ms = (target == 0x8893) ? &g_map_elem : &g_map_array;
     ms->active = 1; ms->target = target; ms->offset = offset;
-    ms->length = (length > 0 && (size_t)length <= sizeof(map_scratch)) ? length : 0;
-    return map_scratch;
+    ms->length = (length > 0 && (size_t)length <= MAP_SCRATCH_SZ) ? length : 0;
+    return scratch;
 }
 void *glMapBufferRangeEXT(uint32_t t, ssize_t o, ssize_t l, uint32_t a) { return glMapBufferRange(t, o, l, a); }
 void *glMapBufferOES(uint32_t target, uint32_t access) {
     (void)access;
+    uint8_t *scratch = get_map_scratch();
+    if (!scratch) return NULL;
     MapState *ms = (target == 0x8893) ? &g_map_elem : &g_map_array;
     ms->active = 1; ms->target = target; ms->offset = 0; ms->length = 0;
-    return map_scratch;
+    return scratch;
 }
 uint8_t glUnmapBuffer(uint32_t target) {
     MapState *ms = (target == 0x8893) ? &g_map_elem : &g_map_array;

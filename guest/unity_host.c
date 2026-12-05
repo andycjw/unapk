@@ -239,11 +239,30 @@ typedef struct {
 } JObj;
 
 #define MAX_OBJS 524288
-static JObj *objs[MAX_OBJS];
-static int free_objs[MAX_OBJS];
+#define OBJS_INIT_CAP 8192
+static JObj **objs = NULL;
+static int objs_cap = 0;
+static int *free_objs = NULL;
 static int nfree_objs = 0;
 static int nobjs = 1; /* 0 = NULL */
 static int live_objs = 0;
+
+/* Caller holds lock. Grows objs + free_objs in lockstep (free-slot count can
+ * never exceed the object-table high water, so one capacity covers both).
+ * Returns 0 at MAX_OBJS or OOM. Safe to retry after a partial failure. */
+static int objs_grow_locked(void) {
+    if (objs_cap >= MAX_OBJS) return 0;
+    int ncap = objs_cap ? objs_cap * 2 : OBJS_INIT_CAP;
+    if (ncap > MAX_OBJS) ncap = MAX_OBJS;
+    JObj **no = (JObj **)realloc(objs, (size_t)ncap * sizeof(JObj *));
+    if (!no) return 0;
+    objs = no;
+    int *nf = (int *)realloc(free_objs, (size_t)ncap * sizeof(int));
+    if (!nf) return 0;
+    free_objs = nf;
+    objs_cap = ncap;
+    return 1;
+}
 
 typedef struct {
     char *cls;
@@ -293,7 +312,7 @@ static void ref_dec_locked(void *ref) {
     if (!o || o->pinned) return;
     if (o->refcnt > 1) { o->refcnt--; return; }
     objs[idx] = NULL;
-    if (nfree_objs < MAX_OBJS) free_objs[nfree_objs++] = (int)idx;
+    if (nfree_objs < objs_cap) free_objs[nfree_objs++] = (int)idx;
     if (live_objs > 0) live_objs--;
     if (o->kind == OBJ_ARRAY && o->elem_sz == 8 && o->cls && o->cls[0] == '[' &&
         (o->cls[1] == 'L' || o->cls[1] == '[') && o->arr_data) {
@@ -369,11 +388,13 @@ static void lf_untrack_locked(void *ref) {
 static void *alloc_obj_locked(int kind, const char *cls, const char *tag) {
     int idx = 0;
     if (nfree_objs > 0) idx = free_objs[--nfree_objs];
-    else if (nobjs < MAX_OBJS) idx = nobjs++;
-    else return NULL;
+    else {
+        if (nobjs >= objs_cap && !objs_grow_locked()) return NULL;
+        idx = nobjs++;
+    }
     JObj *o = (JObj *)calloc(1, sizeof(JObj));
     if (!o) {
-        if (nfree_objs < MAX_OBJS) free_objs[nfree_objs++] = idx;
+        if (nfree_objs < objs_cap) free_objs[nfree_objs++] = idx;
         return NULL;
     }
     o->kind = kind;
@@ -460,10 +481,6 @@ static void *mk_str_utf8_locked(const char *s) {
     JObj *o = get_obj(ref);
     if (!o) return NULL;
     o->utf8 = strdup(s);
-    size_t len = strlen(s);
-    o->u16_len = len;
-    o->utf16 = (uint16_t *)calloc(len + 1, sizeof(uint16_t));
-    for (size_t i = 0; i < len; i++) o->utf16[i] = (uint8_t)s[i];
     return ref;
 }
 
@@ -479,6 +496,17 @@ static void *mk_str_utf16_locked(const uint16_t *u, size_t len) {
         o->utf8[i] = (char)(o->utf16[i] < 128 ? o->utf16[i] : '?');
     }
     return ref;
+}
+
+/* Materialize the UTF-16 view of a utf8-created string on first use.
+ * u16_len is only valid once utf16 exists (both stay 0/NULL before). */
+static void ensure_utf16_locked(JObj *o) {
+    if (!o || o->kind != OBJ_STR || o->utf16) return;
+    size_t len = o->utf8 ? strlen(o->utf8) : 0;
+    o->utf16 = (uint16_t *)calloc(len + 1, sizeof(uint16_t));
+    if (!o->utf16) return;
+    for (size_t i = 0; i < len; i++) o->utf16[i] = (uint8_t)o->utf8[i];
+    o->u16_len = len;
 }
 
 static void *mk_array_locked(const char *cls, int elem_sz, size_t len) {
@@ -1845,8 +1873,8 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
 
     /* java/lang/String */
     if (strcmp(cls, "java/lang/String") == 0 && obj && obj->kind == OBJ_STR) {
-        if (strcmp(name, "length") == 0) { res.i = (int32_t)obj->u16_len; return res; }
-        if (strcmp(name, "isEmpty") == 0) { res.z = (obj->u16_len == 0) ? 1 : 0; return res; }
+        if (strcmp(name, "length") == 0) { ensure_utf16_locked(obj); res.i = (int32_t)obj->u16_len; return res; }
+        if (strcmp(name, "isEmpty") == 0) { ensure_utf16_locked(obj); res.z = (obj->u16_len == 0) ? 1 : 0; return res; }
         if (strcmp(name, "equals") == 0 && nargs >= 1) {
             JObj *o2 = get_obj(args[0].l);
             res.z = (o2 && o2->kind == OBJ_STR && obj->utf8 && o2->utf8 && strcmp(obj->utf8, o2->utf8) == 0) ? 1 : 0;
@@ -1954,7 +1982,10 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             res.i = (int32_t)n;
             return res;
         }
-        if (strcmp(name, "close") == 0) { return res; }
+        if (strcmp(name, "close") == 0) {
+            if (obj && obj->arr_data) { free(obj->arr_data); obj->arr_data = NULL; obj->arr_len = 0; }
+            return res;
+        }
     }
     if (strcmp(cls, "java/util/Scanner") == 0) {
         if (strcmp(name, "useDelimiter") == 0) { ref_inc_locked(target); res.l = target; return res; }
@@ -2955,11 +2986,11 @@ static void *jni_NewString(void *env, const uint16_t *u, int32_t len) {
     (void)env; lock(); void *r = mk_str_utf16_locked(u, (size_t)len); lf_track_locked(r); unlock(); return r;
 }
 static int32_t jni_GetStringLength(void *env, void *s) {
-    (void)env; lock(); JObj *o = get_obj(s); int32_t r = (o && o->kind == OBJ_STR) ? (int32_t)o->u16_len : 0; unlock(); return r;
+    (void)env; lock(); JObj *o = get_obj(s); if (o && o->kind == OBJ_STR) ensure_utf16_locked(o); int32_t r = (o && o->kind == OBJ_STR) ? (int32_t)o->u16_len : 0; unlock(); return r;
 }
 static const uint16_t empty_u16[1] = {0};
 static const uint16_t *jni_GetStringChars(void *env, void *s, uint8_t *isCopy) {
-    (void)env; if (isCopy) *isCopy = 0; lock(); JObj *o = get_obj(s); const uint16_t *r = (o && o->utf16) ? o->utf16 : empty_u16; unlock(); return r;
+    (void)env; if (isCopy) *isCopy = 0; lock(); JObj *o = get_obj(s); ensure_utf16_locked(o); const uint16_t *r = (o && o->utf16) ? o->utf16 : empty_u16; unlock(); return r;
 }
 static void jni_ReleaseStringChars(void *env, void *s, const uint16_t *c) { (void)env; (void)s; (void)c; }
 static void *jni_NewStringUTF(void *env, const char *s) {
@@ -2974,6 +3005,7 @@ static const char *jni_GetStringUTFChars(void *env, void *s, uint8_t *isCopy) {
 static void jni_ReleaseStringUTFChars(void *env, void *s, const char *c) { (void)env; (void)s; (void)c; }
 static void jni_GetStringRegion(void *env, void *s, int32_t start, int32_t len, uint16_t *buf) {
     (void)env; lock(); JObj *o = get_obj(s);
+    ensure_utf16_locked(o);
     if (o && o->utf16 && buf && start >= 0 && len > 0 && (size_t)(start + len) <= o->u16_len)
         memcpy(buf, o->utf16 + start, (size_t)len * 2);
     unlock();

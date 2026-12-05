@@ -29,6 +29,8 @@ Run unmodified **ARM64 & 32-bit ARM (`armeabi-v7a`) Unity, native NDK, and Java/
 unapk/
 ├── package.json                      # npm dependency: unkernel (prebuilt wasm + JS)
 ├── guest/                            # generic ARM64/ARM32 Android/engine shims (Bionic C & musl JNI/Java)
+│   ├── host_common.h                 # Shared host runtime: _start, Bionic decls, EGL init, CPU pin, time, vsock:5002/5003
+│   ├── host_jni.h                    # Shared minimal JNIEnv + JavaVM shim with per-host dispatch hooks
 │   ├── unity_host.c                  # Unity JNI lifecycle host, UWR, SharedPrefs, UniWebView, input
 │   ├── retro_host.c                  # Retro Engine (RSDK) JNI host, multi-touch, keyboard, video trigger
 │   ├── ka3d_host.c                   # Rovio Ka3D (com.rovio.ka3d) dual-arch JNI host, ZIP assets, audio pump

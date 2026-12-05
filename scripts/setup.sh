@@ -336,6 +336,39 @@ with zipfile.ZipFile(pkg_path, "r") as z:
             stage_stripped_apk(z, os.path.join(app_dir, "app.apk"))
 PY
 
+prepare_apk_cache() {
+  local cache_name="$1"
+  local pkgs="$2"
+  local with_community="${3:-0}"
+  APK_CACHE_ARG=""
+  USE_NET=1
+  SAVE_APK_CACHE=0
+  rm -rf "$WORK_DIR/$cache_name" && mkdir -p "$WORK_DIR/$cache_name"
+  if [ -d "$BUILD_ROOT/$cache_name" ] && ls "$BUILD_ROOT/$cache_name/"*.apk >/dev/null 2>&1; then
+    cp "$BUILD_ROOT/$cache_name/"*.apk "$WORK_DIR/$cache_name/"
+    find "$WORK_DIR/$cache_name" -name '._*' -delete
+    APK_CACHE_ARG="apk add --no-network --allow-untrusted /mnt/work/$cache_name/*.apk >/dev/null"
+    USE_NET=0
+  else
+    local repo_cmd=""
+    if [ "$with_community" = "1" ]; then
+      repo_cmd="echo https://dl-cdn.alpinelinux.org/alpine/v3.24/community >> /etc/apk/repositories && "
+    fi
+    APK_CACHE_ARG="${repo_cmd}apk update >/dev/null && apk fetch --recursive -o /mnt/work/$cache_name $pkgs >/dev/null && apk add --no-network --allow-untrusted /mnt/work/$cache_name/*.apk >/dev/null"
+    SAVE_APK_CACHE=1
+  fi
+}
+
+save_apk_cache() {
+  local cache_name="$1"
+  if [ "$SAVE_APK_CACHE" = "1" ] && ls "$WORK_DIR/$cache_name/"*.apk >/dev/null 2>&1; then
+    mkdir -p "$BUILD_ROOT/$cache_name"
+    cp "$WORK_DIR/$cache_name/"*.apk "$BUILD_ROOT/$cache_name/"
+    find "$BUILD_ROOT/$cache_name" -name '._*' -delete
+  fi
+  rm -rf "$WORK_DIR/$cache_name"
+}
+
 echo "=== [5/6] Compiling guest shims inside unkernel (host=$HOST_BIN) ==="
 if [ "$HOST_BIN" = "dex_host" ]; then
   mkdir -p "$BUILD_ROOT/tools" "$WORK_DIR/jvm/lib"
@@ -349,20 +382,7 @@ if [ "$HOST_BIN" = "dex_host" ]; then
   if [ -d "$PROFILE_DIR/stubs" ]; then
     cp -R "$PROFILE_DIR/stubs" "$WORK_DIR/_stubs"
   fi
-  APK_CACHE_ARG=""
-  USE_NET=1
-  SAVE_JVM_CACHE=0
-  if [ -d "$BUILD_ROOT/apkcache-jvm" ] && ls "$BUILD_ROOT/apkcache-jvm/"*.apk >/dev/null 2>&1; then
-    rm -rf "$WORK_DIR/apkcache-jvm" && mkdir -p "$WORK_DIR/apkcache-jvm"
-    cp "$BUILD_ROOT/apkcache-jvm/"*.apk "$WORK_DIR/apkcache-jvm/"
-    find "$WORK_DIR/apkcache-jvm" -name '._*' -delete
-    APK_CACHE_ARG="apk add --no-network --allow-untrusted /mnt/work/apkcache-jvm/*.apk >/dev/null"
-    USE_NET=0
-  else
-    rm -rf "$WORK_DIR/apkcache-jvm" && mkdir -p "$WORK_DIR/apkcache-jvm"
-    APK_CACHE_ARG="echo https://dl-cdn.alpinelinux.org/alpine/v3.24/community >> /etc/apk/repositories && apk update >/dev/null && apk fetch --recursive -o /mnt/work/apkcache-jvm gcc musl-dev binutils openjdk8 libpng-dev libvorbis-dev libogg-dev >/dev/null && apk add --no-network --allow-untrusted /mnt/work/apkcache-jvm/*.apk >/dev/null"
-    SAVE_JVM_CACHE=1
-  fi
+  prepare_apk_cache apkcache-jvm "gcc musl-dev binutils openjdk8 libpng-dev libvorbis-dev libogg-dev" 1
   DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" TIMEOUT_MS=420000 node "$ROOT/scripts/run_guest.mjs" "
     set -e
     $APK_CACHE_ARG
@@ -416,27 +436,10 @@ if [ "$HOST_BIN" = "dex_host" ]; then
     ls -lh /mnt/work/app/lib/lib*.so /mnt/work/app/*.jar
     du -sh /mnt/work/jvm
   "
-  if [ "$SAVE_JVM_CACHE" = "1" ] && ls "$WORK_DIR/apkcache-jvm/"*.apk >/dev/null 2>&1; then
-    mkdir -p "$BUILD_ROOT/apkcache-jvm"
-    cp "$WORK_DIR/apkcache-jvm/"*.apk "$BUILD_ROOT/apkcache-jvm/"
-    find "$BUILD_ROOT/apkcache-jvm" -name '._*' -delete
-  fi
-  rm -rf "$WORK_DIR/_stubs" "$WORK_DIR/apkcache" "$WORK_DIR/apkcache-jvm"
+  save_apk_cache apkcache-jvm
+  rm -rf "$WORK_DIR/_stubs" "$WORK_DIR/apkcache"
 elif [ "$ABI" = "armeabi-v7a" ]; then
-  APK_CACHE_ARG=""
-  USE_NET=1
-  SAVE_ARM32_CACHE=0
-  if [ -d "$BUILD_ROOT/apkcache-arm32" ] && ls "$BUILD_ROOT/apkcache-arm32/"*.apk >/dev/null 2>&1; then
-    rm -rf "$WORK_DIR/apkcache-arm32" && mkdir -p "$WORK_DIR/apkcache-arm32"
-    cp "$BUILD_ROOT/apkcache-arm32/"*.apk "$WORK_DIR/apkcache-arm32/"
-    find "$WORK_DIR/apkcache-arm32" -name '._*' -delete
-    APK_CACHE_ARG="apk add --no-network --allow-untrusted /mnt/work/apkcache-arm32/*.apk >/dev/null"
-    USE_NET=0
-  else
-    rm -rf "$WORK_DIR/apkcache-arm32" && mkdir -p "$WORK_DIR/apkcache-arm32"
-    APK_CACHE_ARG="echo https://dl-cdn.alpinelinux.org/alpine/v3.24/community >> /etc/apk/repositories && apk update >/dev/null && apk fetch --recursive -o /mnt/work/apkcache-arm32 qemu-arm clang lld >/dev/null && apk add --no-network --allow-untrusted /mnt/work/apkcache-arm32/*.apk >/dev/null"
-    SAVE_ARM32_CACHE=1
-  fi
+  prepare_apk_cache apkcache-arm32 "qemu-arm clang lld" 1
   HOST_BUILD_CMD=""
   if [ "$HOST_BIN" = "ka3d_host" ]; then
     HOST_BUILD_CMD='$CC32 -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/ka3d_host /mnt/guest/ka3d_host.c -L/mnt/work/android/lib -lc -ldl -lm -lz -lEGL'
@@ -458,45 +461,30 @@ elif [ "$ABI" = "armeabi-v7a" ]; then
     $HOST_BUILD_CMD
     ls -lh /mnt/work/android/bin/qemu-arm /mnt/work/android/bin/$HOST_BIN /mnt/work/android/lib/lib*.so
   "
-  if [ "$SAVE_ARM32_CACHE" = "1" ] && ls "$WORK_DIR/apkcache-arm32/"*.apk >/dev/null 2>&1; then
-    mkdir -p "$BUILD_ROOT/apkcache-arm32"
-    cp "$WORK_DIR/apkcache-arm32/"*.apk "$BUILD_ROOT/apkcache-arm32/"
-    find "$BUILD_ROOT/apkcache-arm32" -name '._*' -delete
+  save_apk_cache apkcache-arm32
+else
+  prepare_apk_cache apkcache "gcc binutils" 0
+  HOST_BUILD_CMD=""
+  if [ "$HOST_BIN" = "retro_host" ]; then
+    HOST_BUILD_CMD='gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/retro_host /mnt/guest/retro_host.c -L/mnt/work/android/lib64 -lc -ldl -lm -lEGL'
+  else
+    HOST_BUILD_CMD='gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/unity_host /mnt/guest/unity_host.c -L/mnt/work/android/lib64 -lc -ldl -lm -lGLESv2 -lEGL'
   fi
-  rm -rf "$WORK_DIR/apkcache-arm32"
-else
-APK_CACHE_ARG=""
-if [ -d "$BUILD_ROOT/apkcache" ] && ls "$BUILD_ROOT/apkcache/"*.apk >/dev/null 2>&1; then
-  mkdir -p "$WORK_DIR/apkcache"
-  cp "$BUILD_ROOT/apkcache/"*.apk "$WORK_DIR/apkcache/"
-  APK_CACHE_ARG="apk add --no-network --allow-untrusted /mnt/work/apkcache/*.apk >/dev/null"
-  USE_NET=0
-else
-  APK_CACHE_ARG="apk add --no-cache gcc binutils >/dev/null"
-  USE_NET=1
-fi
-
-HOST_BUILD_CMD=""
-if [ "$HOST_BIN" = "retro_host" ]; then
-  HOST_BUILD_CMD='gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/retro_host /mnt/guest/retro_host.c -L/mnt/work/android/lib64 -lc -ldl -lm -lEGL'
-else
-  HOST_BUILD_CMD='gcc -O2 -fPIE -pie -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,-dynamic-linker,/mnt/work/android/bin/linker64 -Wl,--no-as-needed -Wl,--allow-shlib-undefined -Wl,-e,_start -o /mnt/work/android/bin/unity_host /mnt/guest/unity_host.c -L/mnt/work/android/lib64 -lc -ldl -lm -lGLESv2 -lEGL'
-fi
-
-DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/run_guest.mjs" "
-  set -e
-  $APK_CACHE_ARG
-  SHLIB='gcc -O2 -fPIC -shared -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,--allow-shlib-undefined'
-  \$SHLIB -Wl,-soname,liblog.so       -o /mnt/work/android/lib64/liblog.so       /mnt/guest/liblog.c       -L/mnt/work/android/lib64 -lc
-  \$SHLIB -Wl,-soname,libandroid.so   -o /mnt/work/android/lib64/libandroid.so   /mnt/guest/libandroid.c   -L/mnt/work/android/lib64 -lc
-  \$SHLIB -Wl,-soname,libGLESv2.so    -o /mnt/work/android/lib64/libGLESv2.so    /mnt/guest/libGLESv2.c    -L/mnt/work/android/lib64 -lc
-  \$SHLIB -Wl,-soname,libGLESv1_CM.so -o /mnt/work/android/lib64/libGLESv1_CM.so /mnt/guest/libGLESv1_CM.c -L/mnt/work/android/lib64 -lc -ldl -lm
-  \$SHLIB -Wl,-soname,libEGL.so       -o /mnt/work/android/lib64/libEGL.so       /mnt/guest/libEGL.c       -L/mnt/work/android/lib64 -lc -ldl
-  \$SHLIB -Wl,-soname,libOpenSLES.so  -o /mnt/work/android/lib64/libOpenSLES.so  /mnt/guest/libOpenSLES.c  -L/mnt/work/android/lib64 -lc
-  \$SHLIB -Wl,-soname,libnet_vsock.so -o /mnt/work/android/lib64/libnet_vsock.so /mnt/guest/libnet_vsock.c -L/mnt/work/android/lib64 -lc -ldl
-  $HOST_BUILD_CMD
-  ls -lh /mnt/work/android/bin/$HOST_BIN /mnt/work/android/lib64/lib*.so
-"
+  DISTRO="$ALPINE_EROFS" WORK_DIR="$WORK_DIR" NET="$USE_NET" node "$ROOT/scripts/run_guest.mjs" "
+    set -e
+    $APK_CACHE_ARG
+    SHLIB='gcc -O2 -fPIC -shared -nostdlib -fno-stack-protector -mno-outline-atomics -Wl,--allow-shlib-undefined'
+    \$SHLIB -Wl,-soname,liblog.so       -o /mnt/work/android/lib64/liblog.so       /mnt/guest/liblog.c       -L/mnt/work/android/lib64 -lc
+    \$SHLIB -Wl,-soname,libandroid.so   -o /mnt/work/android/lib64/libandroid.so   /mnt/guest/libandroid.c   -L/mnt/work/android/lib64 -lc
+    \$SHLIB -Wl,-soname,libGLESv2.so    -o /mnt/work/android/lib64/libGLESv2.so    /mnt/guest/libGLESv2.c    -L/mnt/work/android/lib64 -lc
+    \$SHLIB -Wl,-soname,libGLESv1_CM.so -o /mnt/work/android/lib64/libGLESv1_CM.so /mnt/guest/libGLESv1_CM.c -L/mnt/work/android/lib64 -lc -ldl -lm
+    \$SHLIB -Wl,-soname,libEGL.so       -o /mnt/work/android/lib64/libEGL.so       /mnt/guest/libEGL.c       -L/mnt/work/android/lib64 -lc -ldl
+    \$SHLIB -Wl,-soname,libOpenSLES.so  -o /mnt/work/android/lib64/libOpenSLES.so  /mnt/guest/libOpenSLES.c  -L/mnt/work/android/lib64 -lc
+    \$SHLIB -Wl,-soname,libnet_vsock.so -o /mnt/work/android/lib64/libnet_vsock.so /mnt/guest/libnet_vsock.c -L/mnt/work/android/lib64 -lc -ldl
+    $HOST_BUILD_CMD
+    ls -lh /mnt/work/android/bin/$HOST_BIN /mnt/work/android/lib64/lib*.so
+  "
+  save_apk_cache apkcache
 fi
 
 echo "=== [6/6] Packing read-only work.erofs ==="

@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <png.h>
 #include <vorbis/vorbisfile.h>
+#include "host_common.h"
 
 /* ---- libGLESv2.so imports ---- */
 extern void unapk_gles_emit_swap(void);
@@ -532,131 +533,21 @@ Java_unapk_NativeBridge_decodePng(JNIEnv *e, jclass c, jbyteArray pngBytes, jint
 }
 
 /* ======================== vsock:5002 Live Input & Control ======================== */
-#define AF_VSOCK_U 40
-#define VMADDR_CID_HOST_U 2
-#define INPUT_VSOCK_PORT 5002
-#define AUDIO_VSOCK_PORT 5003
-
-struct sockaddr_vm_u {
-    uint16_t svm_family;
-    uint16_t svm_reserved1;
-    uint32_t svm_port;
-    uint32_t svm_cid;
-    uint8_t svm_flags;
-    uint8_t svm_zero[3];
-};
-
-typedef struct {
-    int32_t kind;
-    float x, y;
-    int32_t pid;
-} InEvt;
-
-#define IN_CAP 256
-static InEvt g_in_q[IN_CAP];
-static int g_in_head = 0, g_in_tail = 0;
-static pthread_mutex_t g_in_mtx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_tx_mtx = PTHREAD_MUTEX_INITIALIZER;
-static int g_in_fd = -1;
 static volatile int g_in_started = 0;
-
-static int read_exact(int fd, void *buf, size_t n) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = read(fd, p + got, n - got);
-        if (r <= 0) return -1;
-        got += (size_t)r;
-    }
-    return 0;
-}
-
-static int write_exact(int fd, const void *buf, size_t n) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t sent = 0;
-    while (sent < n) {
-        ssize_t w = write(fd, p + sent, n - sent);
-        if (w <= 0) return -1;
-        sent += (size_t)w;
-    }
-    return 0;
-}
-
-static void *input_thread_fn(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    for (;;) {
-        uint8_t hdr[11];
-        if (read_exact(fd, hdr, sizeof(hdr)) != 0) break;
-        InEvt ev;
-        ev.kind = (int32_t)hdr[0];
-        memcpy(&ev.x, hdr + 1, 4);
-        memcpy(&ev.y, hdr + 5, 4);
-        ev.pid = 0;
-        uint16_t slen = (uint16_t)(hdr[9] | (hdr[10] << 8));
-        if (slen > 0) {
-            char tbuf[32];
-            uint16_t keep = (slen < sizeof(tbuf) - 1) ? slen : (uint16_t)(sizeof(tbuf) - 1);
-            if (read_exact(fd, tbuf, keep) != 0) break;
-            tbuf[keep] = 0;
-            ev.pid = (int32_t)strtol(tbuf, NULL, 10);
-            uint16_t rem = slen - keep;
-            while (rem > 0) {
-                uint8_t sink[64];
-                uint16_t take = rem > sizeof(sink) ? (uint16_t)sizeof(sink) : rem;
-                if (read_exact(fd, sink, take) != 0) { rem = 0; break; }
-                rem -= take;
-            }
-        }
-        pthread_mutex_lock(&g_in_mtx);
-        int next = (g_in_tail + 1) % IN_CAP;
-        if (next != g_in_head) { g_in_q[g_in_tail] = ev; g_in_tail = next; }
-        pthread_mutex_unlock(&g_in_mtx);
-    }
-    pthread_mutex_lock(&g_tx_mtx);
-    g_in_fd = -1;
-    close(fd);
-    pthread_mutex_unlock(&g_tx_mtx);
-    return NULL;
-}
 
 JNIEXPORT void JNICALL
 Java_unapk_NativeBridge_startInput(JNIEnv *e, jclass c) {
-    (void)e;(void)c;
+    (void)e; (void)c;
     if (g_in_started) return;
     g_in_started = 1;
-    int fd = socket(AF_VSOCK_U, SOCK_STREAM, 0);
-    if (fd < 0) return;
-    struct sockaddr_vm_u svm;
-    memset(&svm, 0, sizeof(svm));
-    svm.svm_family = AF_VSOCK_U;
-    svm.svm_cid = VMADDR_CID_HOST_U;
-    svm.svm_port = INPUT_VSOCK_PORT;
-    if (connect(fd, (struct sockaddr *)&svm, sizeof(svm)) != 0) {
-        close(fd);
-        return;
-    }
-    pthread_mutex_lock(&g_tx_mtx);
-    g_in_fd = fd;
-    pthread_mutex_unlock(&g_tx_mtx);
-    fprintf(stderr, "[dex-input] connected vsock:5002\n");
-    pthread_t tid;
-    pthread_create(&tid, NULL, input_thread_fn, (void *)(intptr_t)fd);
-    pthread_detach(tid);
+    host_input_start("dex-input", NULL);
 }
 
 JNIEXPORT jboolean JNICALL
 Java_unapk_NativeBridge_pollInput(JNIEnv *e, jclass c, jintArray outInt, jfloatArray outFloat) {
     (void)c;
-    InEvt ev;
-    int has = 0;
-    pthread_mutex_lock(&g_in_mtx);
-    if (g_in_head != g_in_tail) {
-        ev = g_in_q[g_in_head];
-        g_in_head = (g_in_head + 1) % IN_CAP;
-        has = 1;
-    }
-    pthread_mutex_unlock(&g_in_mtx);
-    if (!has) return JNI_FALSE;
+    HostInEvt ev;
+    if (!host_input_pop(&ev)) return JNI_FALSE;
     if (outInt) {
         jint iv[2] = { ev.kind, ev.pid };
         (*e)->SetIntArrayRegion(e, outInt, 0, 2, iv);
@@ -671,18 +562,10 @@ Java_unapk_NativeBridge_pollInput(JNIEnv *e, jclass c, jintArray outInt, jfloatA
 JNIEXPORT void JNICALL
 Java_unapk_NativeBridge_sendJson(JNIEnv *e, jclass c, jstring msg) {
     (void)c;
-    if (!msg || g_in_fd < 0) return;
+    if (!msg) return;
     const char *s = (*e)->GetStringUTFChars(e, msg, NULL);
     if (!s) return;
-    size_t len = strlen(s);
-    if (len > 0 && len < 4000) {
-        uint8_t pkt[4096];
-        memcpy(pkt, s, len);
-        pkt[len] = '\n';
-        pthread_mutex_lock(&g_tx_mtx);
-        if (g_in_fd >= 0) write_exact(g_in_fd, pkt, len + 1);
-        pthread_mutex_unlock(&g_tx_mtx);
-    }
+    host_input_send_line(s, strlen(s));
     (*e)->ReleaseStringUTFChars(e, msg, s);
 }
 
@@ -739,28 +622,14 @@ static void *mixer_thread_fn(void *arg) {
     (void)arg;
     const char *en = getenv("UNAPK_AUDIO_VSOCK");
     if (!en || en[0] != '1') return NULL;
-    int fd = socket(AF_VSOCK_U, SOCK_STREAM, 0);
+    int fd = host_vsock_connect(HOST_AUDIO_VSOCK_PORT);
     if (fd < 0) return NULL;
-    struct sockaddr_vm_u svm;
-    memset(&svm, 0, sizeof(svm));
-    svm.svm_family = AF_VSOCK_U;
-    svm.svm_cid = VMADDR_CID_HOST_U;
-    svm.svm_port = AUDIO_VSOCK_PORT;
-    if (connect(fd, (struct sockaddr *)&svm, sizeof(svm)) != 0) {
-        close(fd);
-        return NULL;
-    }
     fprintf(stderr, "[dex-audio] connected vsock:5003 (%dHz stereo)\n", MIX_RATE);
 
     uint8_t pkt[12 + MIX_CHUNK_FRAMES * 4];
     int16_t *out_pcm = (int16_t *)(pkt + 12);
-    uint32_t rate32 = MIX_RATE;
-    uint16_t ch16 = 2, bits16 = 16;
     uint32_t pay32 = MIX_CHUNK_FRAMES * 4;
-    memcpy(pkt + 0, &rate32, 4);
-    memcpy(pkt + 4, &ch16, 2);
-    memcpy(pkt + 6, &bits16, 2);
-    memcpy(pkt + 8, &pay32, 4);
+    host_audio_pack_hdr(pkt, MIX_RATE, 2, 16, pay32);
 
     const uint64_t chunk_ns = (1000000000ULL * MIX_CHUNK_FRAMES) / MIX_RATE;
     uint64_t next_ns = 0;
@@ -804,17 +673,12 @@ static void *mixer_thread_fn(void *arg) {
             else if (s < -32768) s = -32768;
             out_pcm[i] = (int16_t)s;
         }
-        if (write_exact(fd, pkt, 12 + pay32) != 0) break;
+        if (host_write_exact(fd, pkt, 12 + pay32) != 0) break;
 
-        struct timespec now_ts;
-        clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
+        uint64_t now_ns = host_now_ns();
         if (next_ns == 0 || now_ns > next_ns + chunk_ns * 2) next_ns = now_ns + chunk_ns;
         else next_ns += chunk_ns;
-        if (next_ns > now_ns) {
-            struct timespec req = { (time_t)(next_ns / 1000000000ULL), (long)(next_ns % 1000000000ULL) };
-            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &req, NULL);
-        }
+        if (next_ns > now_ns) host_sleep_abs_ns(next_ns, 0);
     }
     close(fd);
     return NULL;

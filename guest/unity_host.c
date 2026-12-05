@@ -746,6 +746,17 @@ static int read_exact(int fd, void *dst, size_t n) {
     return 0;
 }
 
+static int write_full(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w <= 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
 static void *input_thread_fn(void *arg) {
     (void)arg;
     int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
@@ -1455,30 +1466,13 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         g_uwr_cls = ucls;
         unlock();
 
-        /* Parse URL: scheme://host[:port]/path */
-        int port = 80;
-        const char *p = url;
-        if (strncmp(p, "https://", 8) == 0) { port = 443; p += 8; }
-        else if (strncmp(p, "http://", 7) == 0) { port = 80; p += 7; }
-        else {
+        /* Validate scheme only — the /uwr endpoint re-parses the verbatim URL
+         * for host/port/portMap/TLS routing. */
+        if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) {
             lock(); void *ms = mk_str_utf8_locked("Malformed URL"); unlock();
             if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 5, ms);
             lock(); ref_dec_locked(ms); return res;
         }
-        const char *slash = strstr(p, "/");
-        char hostport[256], host[256];
-        size_t hplen = slash ? (size_t)(slash - p) : strlen(p);
-        if (hplen >= sizeof(hostport)) hplen = sizeof(hostport) - 1;
-        memcpy(hostport, p, hplen); hostport[hplen] = 0;
-        const char *colon = strstr(hostport, ":");
-        if (colon) {
-            size_t hl = (size_t)(colon - hostport);
-            memcpy(host, hostport, hl); host[hl] = 0;
-            port = (int)strtol(colon + 1, NULL, 10);
-        } else {
-            snprintf(host, sizeof(host), "%s", hostport);
-        }
-        const char *path = slash ? slash : "/";
 
         /* Optional upload body */
         uint8_t *upbuf = NULL;
@@ -1500,185 +1494,150 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
             lock(); ref_dec_locked(bb); unlock();
         }
 
-        /* Build inner raw HTTP/1.1 request */
-        size_t raw_cap = 4096 + uplen;
-        char *raw_req = (char *)malloc(raw_cap);
-        int hsz = snprintf(raw_req, raw_cap, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s",
-                           method, path, host, hlines);
-        if (uplen > 0 && !strstr(hlines, "Content-Length") && !strstr(hlines, "content-length")) {
-            hsz += snprintf(raw_req + hsz, raw_cap - (size_t)hsz, "Content-Length: %zu\r\n", uplen);
-        }
-        hsz += snprintf(raw_req + hsz, raw_cap - (size_t)hsz, "\r\n");
-        if (uplen > 0) memcpy(raw_req + hsz, upbuf, uplen);
-        size_t raw_len = (size_t)hsz + uplen;
-        if (upbuf) free(upbuf);
-
-        /* Wrap in POST /raw/<port> to ws2tcp on 10.0.2.2:9500 */
-        int fd = socket(2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
-        uint8_t sa[16]; memset(sa, 0, sizeof(sa));
-        sa[0] = 2; sa[1] = 0; sa[2] = (uint8_t)(9500 >> 8); sa[3] = (uint8_t)(9500 & 0xff);
-        sa[4] = 10; sa[5] = 0; sa[6] = 2; sa[7] = 2;
-        if (fd < 0 || connect(fd, sa, 16) != 0) {
+        /* Direct AF_VSOCK:5004 binary-framed UWR bridge (no inner/outer HTTP
+         * framing, no per-asset WebSocket, no 2x body buffering):
+         * request  [u32le methodLen][method][u32le urlLen][url][u32le hdrLen][hlines][u32le bodyLen][body]
+         * response [u32le status][u32le hdrLen][hdr][raw body bytes to EOF] */
+        size_t mlen = strlen(method), ulen = strlen(url), hlen = strlen(hlines);
+        int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+        struct sockaddr_vm_tb svm;
+        memset(&svm, 0, sizeof(svm));
+        svm.svm_family = AF_VSOCK;
+        svm.svm_cid = VMADDR_CID_HOST;
+        svm.svm_port = 5004;
+        if (fd < 0 || connect(fd, &svm, (uint32_t)sizeof(svm)) != 0) {
             if (fd >= 0) close(fd);
-            free(raw_req);
-            dprintf(2, "[uwr] FAIL connect ws2tcp %s\n", url);
+            if (upbuf) free(upbuf);
+            dprintf(2, "[uwr] FAIL connect vsock:5004 %s\n", url);
             lock(); void *ms = mk_str_utf8_locked("connect failed"); unlock();
             if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
             lock(); ref_dec_locked(ms); return res;
         }
-        char outer_hdr[512];
-        int ohlen = snprintf(outer_hdr, sizeof(outer_hdr),
-            "POST /raw/%d HTTP/1.1\r\nHost: 10.0.2.2:9500\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-            port, raw_len);
-        size_t sent = 0;
-        while (sent < (size_t)ohlen) { ssize_t w = send(fd, outer_hdr + sent, (size_t)ohlen - sent, 0); if (w <= 0) break; sent += (size_t)w; }
-        sent = 0;
-        while (sent < raw_len) { ssize_t w = send(fd, raw_req + sent, raw_len - sent, 0); if (w <= 0) break; sent += (size_t)w; }
-        free(raw_req);
-
-        /* Read entire response from ws2tcp */
-        size_t rcap = 65536, rlen = 0;
-        uint8_t *rbuf = (uint8_t *)malloc(rcap);
-        for (;;) {
-            if (rlen + 16384 > rcap) { rcap *= 2; rbuf = (uint8_t *)realloc(rbuf, rcap); }
-            ssize_t n = recv(fd, rbuf + rlen, rcap - rlen - 1, 0);
-            if (n <= 0) break;
-            rlen += (size_t)n;
-        }
-        close(fd);
-        rbuf[rlen] = 0;
-
-        /* Strip outer ws2tcp HTTP response headers (and dechunk outer if Transfer-Encoding: chunked) */
-        uint8_t *inner = NULL;
-        size_t inner_len = 0;
-        size_t oh_end = 0;
-        for (size_t k = 0; k + 3 < rlen; k++) {
-            if (rbuf[k] == '\r' && rbuf[k+1] == '\n' && rbuf[k+2] == '\r' && rbuf[k+3] == '\n') {
-                oh_end = k;
-                inner = rbuf + k + 4;
-                inner_len = rlen - (k + 4);
-                break;
-            }
-        }
-        int outer_ok = (rlen > 12 && strncmp((char *)rbuf, "HTTP/1.1 200", 12) == 0);
-        if (!outer_ok || !inner || inner_len < 12) {
-            dprintf(2, "[uwr] FAIL ws2tcp outer_ok=%d rlen=%zu %s\n", outer_ok, rlen, url);
-            free(rbuf);
-            lock(); void *ms = mk_str_utf8_locked("IOException"); unlock();
+        size_t fhlen = 16 + mlen + ulen + hlen;
+        uint8_t *fh = (uint8_t *)malloc(fhlen);
+        if (!fh) {
+            close(fd);
+            if (upbuf) free(upbuf);
+            lock(); void *ms = mk_str_utf8_locked("out of memory"); unlock();
             if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
             lock(); ref_dec_locked(ms); return res;
         }
-        rbuf[oh_end] = 0;
-        int outer_chunked = (strstr((char *)rbuf, "chunked") != NULL || strstr((char *)rbuf, "Chunked") != NULL);
-        uint8_t *dechunk_outer = NULL;
-        if (outer_chunked) {
-            dechunk_outer = (uint8_t *)malloc(inner_len + 1);
-            size_t cp = 0, outp = 0;
-            while (cp < inner_len) {
-                char *ep = NULL;
-                long csz = strtol((char *)(inner + cp), &ep, 16);
-                if (!ep || csz <= 0) break;
-                while (cp < inner_len && inner[cp] != '\n') cp++;
-                if (cp < inner_len) cp++;
-                if (cp + (size_t)csz > inner_len) csz = (long)(inner_len - cp);
-                memcpy(dechunk_outer + outp, inner + cp, (size_t)csz);
-                outp += (size_t)csz;
-                cp += (size_t)csz;
-                if (cp < inner_len && inner[cp] == '\r') cp++;
-                if (cp < inner_len && inner[cp] == '\n') cp++;
-            }
-            dechunk_outer[outp] = 0;
-            inner = dechunk_outer;
-            inner_len = outp;
+        uint8_t *fp = fh;
+        uint32_t lv;
+        lv = (uint32_t)mlen; memcpy(fp, &lv, 4); fp += 4;
+        memcpy(fp, method, mlen); fp += mlen;
+        lv = (uint32_t)ulen; memcpy(fp, &lv, 4); fp += 4;
+        memcpy(fp, url, ulen); fp += ulen;
+        lv = (uint32_t)hlen; memcpy(fp, &lv, 4); fp += 4;
+        memcpy(fp, hlines, hlen); fp += hlen;
+        lv = (uint32_t)uplen; memcpy(fp, &lv, 4); fp += 4;
+        int wfail = write_full(fd, fh, fhlen);
+        if (!wfail && uplen > 0) wfail = write_full(fd, upbuf, uplen);
+        free(fh);
+        if (upbuf) free(upbuf);
+        if (wfail) {
+            close(fd);
+            dprintf(2, "[uwr] FAIL write %s\n", url);
+            lock(); void *ms = mk_str_utf8_locked("write failed"); unlock();
+            if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
+            lock(); ref_dec_locked(ms); return res;
         }
 
-        /* Find inner header end */
-        size_t ih_end = 0;
-        for (size_t k = 0; k + 3 < inner_len; k++) {
-            if (inner[k] == '\r' && inner[k+1] == '\n' && inner[k+2] == '\r' && inner[k+3] == '\n') {
-                ih_end = k; break;
-            }
+        /* Response frame head: status + header block. status 0 = transport error. */
+        uint8_t rh[8];
+        if (read_exact(fd, rh, 8) != 0) {
+            close(fd);
+            dprintf(2, "[uwr] FAIL no response %s\n", url);
+            lock(); void *ms = mk_str_utf8_locked("no response"); unlock();
+            if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
+            lock(); ref_dec_locked(ms); return res;
         }
-        if (ih_end == 0) {
-            if (dechunk_outer) free(dechunk_outer);
-            free(rbuf);
+        uint32_t status, rhlen;
+        memcpy(&status, rh, 4);
+        memcpy(&rhlen, rh + 4, 4);
+        if (rhlen > 262144) {
+            close(fd);
             lock(); void *ms = mk_str_utf8_locked("bad response"); unlock();
             if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
             lock(); ref_dec_locked(ms); return res;
         }
-        /* Parse inner status code */
-        int status_code = 200;
-        const char *sp1 = strstr((char *)inner, " ");
-        if (sp1 && (size_t)(sp1 - (char *)inner) < ih_end) status_code = (int)strtol(sp1 + 1, NULL, 10);
-        if (fn_uwrRespCodeCb) fn_uwrRespCodeCb(&g_jni_env, ucls, ctx, status_code);
+        char *rhdr = (char *)malloc((size_t)rhlen + 1);
+        if (!rhdr || (rhlen > 0 && read_exact(fd, rhdr, rhlen) != 0)) {
+            if (rhdr) free(rhdr);
+            close(fd);
+            lock(); void *ms = mk_str_utf8_locked("bad response"); unlock();
+            if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
+            lock(); ref_dec_locked(ms); return res;
+        }
+        rhdr[rhlen] = 0;
+        if (status == 0) {
+            dprintf(2, "[uwr] FAIL transport %s\n", url);
+            free(rhdr);
+            close(fd);
+            lock(); void *ms = mk_str_utf8_locked("transport error"); unlock();
+            if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
+            lock(); ref_dec_locked(ms); return res;
+        }
+        if (fn_uwrRespCodeCb) fn_uwrRespCodeCb(&g_jni_env, ucls, ctx, (int32_t)status);
 
-        /* Parse inner headers */
-        int is_chunked = 0;
+        /* Header block lines "Key: Value\r\n" */
+        int32_t content_len = -1;
         size_t pos = 0;
-        while (pos < ih_end && inner[pos] != '\n') pos++;
-        if (pos < ih_end) pos++;
-        while (pos < ih_end) {
+        while (pos < rhlen) {
             size_t le = pos;
-            while (le < ih_end && inner[le] != '\r' && inner[le] != '\n') le++;
+            while (le < rhlen && rhdr[le] != '\r' && rhdr[le] != '\n') le++;
             size_t col = pos;
-            while (col < le && inner[col] != ':') col++;
+            while (col < le && rhdr[col] != ':') col++;
             if (col < le) {
                 char hkbuf[128], hvbuf[512];
                 size_t kl = col - pos; if (kl >= sizeof(hkbuf)) kl = sizeof(hkbuf) - 1;
-                memcpy(hkbuf, inner + pos, kl); hkbuf[kl] = 0;
-                size_t vp = col + 1; while (vp < le && inner[vp] == ' ') vp++;
+                memcpy(hkbuf, rhdr + pos, kl); hkbuf[kl] = 0;
+                size_t vp = col + 1; while (vp < le && rhdr[vp] == ' ') vp++;
                 size_t vl = le - vp; if (vl >= sizeof(hvbuf)) vl = sizeof(hvbuf) - 1;
-                memcpy(hvbuf, inner + vp, vl); hvbuf[vl] = 0;
-                if (strncasecmp(hkbuf, "Transfer-Encoding", 17) == 0 && strstr(hvbuf, "chunked")) is_chunked = 1;
+                memcpy(hvbuf, rhdr + vp, vl); hvbuf[vl] = 0;
+                if (strncasecmp(hkbuf, "content-length", 14) == 0) content_len = (int32_t)strtol(hvbuf, NULL, 10);
                 lock(); void *kj = mk_str_utf8_locked(hkbuf), *vj = mk_str_utf8_locked(hvbuf); unlock();
                 if (fn_uwrHeaderCb) fn_uwrHeaderCb(&g_jni_env, ucls, ctx, kj, vj);
                 lock(); ref_dec_locked(kj); ref_dec_locked(vj); unlock();
             }
             pos = le;
-            while (pos < ih_end && (inner[pos] == '\r' || inner[pos] == '\n')) pos++;
+            while (pos < rhlen && (rhdr[pos] == '\r' || rhdr[pos] == '\n')) pos++;
         }
+        free(rhdr);
+        if (content_len >= 0 && fn_uwrContentLenCb) fn_uwrContentLenCb(&g_jni_env, ucls, ctx, content_len);
 
-        uint8_t *raw_body = inner + ih_end + 4;
-        size_t raw_blen = inner_len - (ih_end + 4);
-        uint8_t *body = NULL;
-        size_t blen = 0;
-        if (is_chunked) {
-            body = (uint8_t *)malloc(raw_blen + 1);
-            size_t cp = 0;
-            while (cp < raw_blen) {
-                char *ep = NULL;
-                long csz = strtol((char *)(raw_body + cp), &ep, 16);
-                if (!ep || csz <= 0) break;
-                while (cp < raw_blen && raw_body[cp] != '\n') cp++;
-                if (cp < raw_blen) cp++;
-                if (cp + (size_t)csz > raw_blen) csz = (long)(raw_blen - cp);
-                memcpy(body + blen, raw_body + cp, (size_t)csz);
-                blen += (size_t)csz;
-                cp += (size_t)csz;
-                if (cp < raw_blen && raw_body[cp] == '\r') cp++;
-                if (cp < raw_blen && raw_body[cp] == '\n') cp++;
+        /* Stream body chunks through one reusable 64 KiB buffer + one wrapper object */
+        uint8_t *dnbuf = (uint8_t *)malloc(65536);
+        lock();
+        void *bb = alloc_obj_locked(OBJ_STUB, "java/nio/ByteBuffer", "dnbuf");
+        JObj *bbo = get_obj(bb);
+        if (bbo && dnbuf) { bbo->arr_data = dnbuf; bbo->arr_len = 0; }
+        unlock();
+        if (!bbo || !dnbuf) {
+            if (dnbuf && (!bbo || bbo->arr_data != dnbuf)) free(dnbuf);
+            close(fd);
+            if (bb) { lock(); ref_dec_locked(bb); unlock(); }
+            lock(); void *ms = mk_str_utf8_locked("out of memory"); unlock();
+            if (fn_uwrErrorCb) fn_uwrErrorCb(&g_jni_env, ucls, ctx, 2, ms);
+            lock(); ref_dec_locked(ms); return res;
+        }
+        size_t total = 0;
+        for (;;) {
+            ssize_t n = recv(fd, dnbuf, 65536, 0);
+            if (n <= 0) break;
+            total += (size_t)n;
+            if (fn_uwrDownloadCb) {
+                lock();
+                JObj *bj = get_obj(bb);
+                if (bj) bj->arr_len = (size_t)n;
+                unlock();
+                fn_uwrDownloadCb(&g_jni_env, ucls, ctx, bb, (int32_t)n);
             }
-        } else {
-            body = (uint8_t *)malloc(raw_blen ? raw_blen : 1);
-            if (raw_blen) memcpy(body, raw_body, raw_blen);
-            blen = raw_blen;
         }
-        if (dechunk_outer) free(dechunk_outer);
-        free(rbuf);
-
-        if (fn_uwrContentLenCb) fn_uwrContentLenCb(&g_jni_env, ucls, ctx, (int32_t)blen);
-        if (blen > 0 && fn_uwrDownloadCb) {
-            lock();
-            void *bb = alloc_obj_locked(OBJ_STUB, "java/nio/ByteBuffer", "dnbuf");
-            JObj *bbo = get_obj(bb);
-            bbo->arr_data = body; bbo->arr_len = blen;
-            unlock();
-            fn_uwrDownloadCb(&g_jni_env, ucls, ctx, bb, (int32_t)blen);
-            lock(); ref_dec_locked(bb); unlock();
-        } else {
-            free(body);
-        }
-        dprintf(2, "[uwr] done %s status=%d body=%zuB\n", url, status_code, blen);
+        close(fd);
+        if (content_len < 0 && fn_uwrContentLenCb) fn_uwrContentLenCb(&g_jni_env, ucls, ctx, (int32_t)total);
+        lock(); ref_dec_locked(bb); unlock();
+        dprintf(2, "[uwr] done %s status=%u body=%zuB\n", url, status, total);
         lock();
         return res;
     }

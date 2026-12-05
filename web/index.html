@@ -830,6 +830,62 @@ async function handleNetConn(conn) {
   }
 }
 
+// ---- Direct UnityWebRequest bridge over vsock:5004 ----
+// Guest sends one binary-framed request per connection:
+//   [u32le methodLen][method][u32le urlLen][url][u32le hdrLen][hdr][u32le bodyLen][body]
+// and the /uwr response frame (status+headers+streamed body) is spliced back verbatim.
+async function handleUwrConn(conn) {
+  netStats.uwr9500++;
+  const reader = conn.readable.getReader();
+  const writer = conn.writable.getWriter();
+  try {
+    let buf = new Uint8Array(0);
+    let frameLen = -1;
+    const scanFrame = () => {
+      if (frameLen >= 0 || buf.length < 4) return;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.length);
+      let off = 0;
+      for (let s = 0; s < 4; s++) {
+        if (buf.length < off + 4) return;
+        const len = dv.getUint32(off, true);
+        if (len > 256 * 1024 * 1024) throw new Error("uwr frame section too large");
+        off += 4 + len;
+      }
+      frameLen = off;
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value && value.length) {
+        const nb = new Uint8Array(buf.length + value.length);
+        nb.set(buf); nb.set(value, buf.length);
+        buf = nb;
+        scanFrame();
+      }
+      if (frameLen >= 0 && buf.length >= frameLen) break;
+      if (done) throw new Error("uwr frame truncated");
+    }
+    const frame = buf.subarray(0, frameLen);
+    netStats.txBytes += frameLen;
+    const resp = await fetch("/uwr", { method: "POST", body: frame, cache: "no-store" });
+    if (!resp.ok || !resp.body) throw new Error(`/uwr http ${resp.status}`);
+    const sr = resp.body.getReader();
+    for (;;) {
+      const { value, done } = await sr.read();
+      if (done) break;
+      if (value && value.length) {
+        netStats.rxBytes += value.length;
+        await writer.write(value);
+      }
+    }
+    writer.close().catch(() => {});
+  } catch (err) {
+    log(`[vsock:5004] err: ${err}`);
+    try { writer.close().catch(() => {}); } catch {}
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
 // ---- Live Web Audio output over vsock:5003 (OpenSL ES PCM) ----
 let audioCtx = null;
 let audioGain = null;
@@ -1719,6 +1775,7 @@ try {
   vm.vsock.listen(5001, (c) => { handleNetConn(c); });
   vm.vsock.listen(5002, (c) => { handleInputConn(c); });
   vm.vsock.listen(5003, (c) => { handleAudioConn(c); });
+  vm.vsock.listen(5004, (c) => { handleUwrConn(c); });
 
   const pkg = profile.package || "com.example.app";
   const ver = profile.version || "1.0.0";

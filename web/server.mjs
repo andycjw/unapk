@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Single COOP/COEP static server + WS-to-TCP bridge + folded-in /raw/<port> HTTP/TLS relay.
 import http from "node:http";
+import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
@@ -67,6 +68,44 @@ const ISOLATE_HEADERS = {
 };
 
 // ---- Folded-in UWR /raw/<port> HTTP-to-TCP/TLS relay (replaces standalone ws2tcp.mjs) ----
+/* Incremental chunked-transfer cursor: phases 0=size-line, 1=chunk-data,
+ * 2=data-trailing-CRLF, 3=trailer-lines. Chunk payload bytes are skipped
+ * arithmetically so feeding cost is O(1) per byte worst case (size lines only). */
+function feedChunked(st, buf) {
+  let i = 0;
+  const n = buf.length;
+  while (i < n && !st.done) {
+    if (st.phase === 1) {
+      const take = Math.min(st.remaining, n - i);
+      st.remaining -= take;
+      i += take;
+      if (st.remaining === 0) st.phase = 2;
+      continue;
+    }
+    const c = buf[i++];
+    if (st.phase === 0) {
+      if (c === 10) {
+        const s = Buffer.from(st.line).toString("latin1").trim();
+        const semi = s.indexOf(";");
+        const sz = parseInt(semi >= 0 ? s.slice(0, semi) : s, 16);
+        st.line = [];
+        if (!Number.isFinite(sz) || Number.isNaN(sz)) { st.done = true; return; }
+        if (sz === 0) { st.phase = 3; st.tlEmpty = true; }
+        else { st.phase = 1; st.remaining = sz; }
+      } else if (c !== 13) {
+        if (st.line.length < 24) st.line.push(c);
+        else { st.done = true; return; }
+      }
+    } else if (st.phase === 2) {
+      if (c === 10) st.phase = 0;
+    } else if (st.phase === 3) {
+      if (c === 10 && st.tlEmpty) st.done = true;
+      else if (c === 10) st.tlEmpty = true;
+      else if (c !== 13) st.tlEmpty = false;
+    }
+  }
+}
+
 function respComplete(buf) {
   const hEnd = buf.indexOf("\r\n\r\n");
   if (hEnd < 0) return false;
@@ -120,7 +159,7 @@ function handleRawRelay(req, res, gport) {
       settled = true;
       clearTimeout(idle);
       try { tcp.destroy(); } catch {}
-      const buf = Buffer.concat(out);
+      const buf = Buffer.concat(out); /* single concat, once */
       if (err) {
         res.writeHead(502, { "x-unapk-err": String(err) });
         return res.end();
@@ -136,12 +175,41 @@ function handleRawRelay(req, res, gport) {
       idle = setTimeout(() => finish(null), Number(process.env.UP_IDLE || 8000));
     };
     arm();
+    /* Incremental response completion tracking: headers are accumulated only
+     * until \r\n\r\n (small), then completion is arithmetic (content-length)
+     * or an incremental chunked cursor (payload bytes skipped, not scanned). */
+    let headProbe = Buffer.alloc(0);
+    let headLen = -1;      /* total header bytes incl. final CRLFCRLF, once known */
+    let contentLength = -1;
+    let ck = null;         /* chunked cursor */
+    let totalBytes = 0;
+    const feed = (d) => {
+      out.push(d);
+      totalBytes += d.length;
+      if (headLen < 0) {
+        headProbe = headProbe.length ? Buffer.concat([headProbe, d]) : d;
+        const hEnd = headProbe.indexOf("\r\n\r\n");
+        if (hEnd < 0) return;
+        headLen = hEnd + 4;
+        const head = headProbe.toString("latin1", 0, hEnd);
+        const cl = head.match(/content-length:\s*(\d+)/i);
+        if (cl) contentLength = Number(cl[1]);
+        else if (/transfer-encoding:\s*chunked/i.test(head)) {
+          ck = { phase: 0, remaining: 0, line: [], tlEmpty: true, done: false };
+          if (headProbe.length > headLen) feedChunked(ck, headProbe.subarray(headLen));
+        }
+        headProbe = null;
+      } else if (ck) {
+        feedChunked(ck, d);
+      }
+      if (contentLength >= 0 && totalBytes >= headLen + contentLength) finish(null);
+      else if (ck && ck.done) finish(null);
+    };
     tcp.on("connect", () => tcp.write(body));
     tcp.on("secureConnect", () => tcp.write(body));
     tcp.on("data", (d) => {
-      out.push(d);
+      feed(d);
       arm();
-      if (respComplete(Buffer.concat(out))) finish(null);
     });
     tcp.on("close", () => finish(null));
     tcp.on("error", (e) => finish(e.code || "connect"));
@@ -161,6 +229,96 @@ await new Promise((resolve) => rawSrv.listen(0, "127.0.0.1", () => {
   PORTMAP[9500] = rawPort;
   resolve();
 }));
+
+// ---- POST /uwr — binary-framed UnityWebRequest proxy (no loopback rawSrv hop) ----
+// Request body frame:  [u32le methodLen][method][u32le urlLen][url]
+//                      [u32le hdrLen][hdr "K: V\r\n" lines][u32le bodyLen][body]
+// Response body frame: [u32le status][u32le hdrLen][hdr][raw body bytes streamed to EOF]
+// status 0 = transport error (x-unapk-error header carries the cause). Body bytes
+// pass through verbatim (gzip/content-encoding preserved, node only dechunks).
+function handleUwr(req, res) {
+  const chunks = [];
+  req.on("data", (d) => chunks.push(d));
+  req.on("end", () => {
+    const buf = Buffer.concat(chunks);
+    const sections = [];
+    let off = 0;
+    for (let s = 0; s < 4; s++) {
+      if (off + 4 > buf.length) { res.writeHead(400); return res.end("bad frame"); }
+      const len = buf.readUInt32LE(off);
+      off += 4;
+      if (len > 256 * 1024 * 1024 || off + len > buf.length) { res.writeHead(400); return res.end("bad frame"); }
+      sections.push(buf.subarray(off, off + len));
+      off += len;
+    }
+    const method = sections[0].toString("latin1") || "GET";
+    const url = sections[1].toString("latin1");
+    const hdrRaw = sections[2].toString("latin1");
+    const body = sections[3];
+
+    const um = url.match(/^(https?):\/\/([^\/:]+)(?::(\d+))?(\/.*)?$/i);
+    const sendErrorFrame = (msg) => {
+      const hdrBuf = Buffer.from(`x-unapk-error: ${msg}\r\n`, "latin1");
+      const head = Buffer.alloc(8);
+      head.writeUInt32LE(0, 0);
+      head.writeUInt32LE(hdrBuf.length, 4);
+      if (!res.headersSent) res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(Buffer.concat([head, hdrBuf]));
+    };
+    if (!um) return sendErrorFrame("malformed url");
+    const host = um[2];
+    const gport = um[3] ? Number(um[3]) : (um[1].toLowerCase() === "https" ? 443 : 80);
+    const pathQ = um[4] || "/";
+    const tport = PORTMAP[gport] || gport;
+    const useTls = TLS_TARGETS.has(tport);
+
+    const outHeaders = {};
+    for (const line of hdrRaw.split("\r\n")) {
+      if (!line) continue;
+      const col = line.indexOf(":");
+      if (col <= 0) continue;
+      const k = line.slice(0, col).trim();
+      const v = line.slice(col + 1).trim();
+      if (/^(connection|host|content-length|transfer-encoding|keep-alive)$/i.test(k)) continue;
+      outHeaders[k] = v;
+    }
+    outHeaders["host"] = host; /* match legacy raw relay: Host carries hostname w/o port */
+
+    const reqOpts = {
+      host: "127.0.0.1",
+      port: tport,
+      path: pathQ,
+      method,
+      headers: outHeaders,
+    };
+    const breq = (useTls ? https : http).request(
+      useTls ? { ...reqOpts, servername: host, rejectUnauthorized: false } : reqOpts,
+      (bres) => {
+        const hadTE = "transfer-encoding" in bres.headers;
+        const lines = [];
+        for (const [k, v] of Object.entries(bres.headers)) {
+          if (/^(transfer-encoding|connection|keep-alive)$/i.test(k)) continue;
+          if (hadTE && /^content-length$/i.test(k)) continue; /* stale after dechunk */
+          if (Array.isArray(v)) for (const vv of v) lines.push(`${k}: ${vv}\r\n`);
+          else lines.push(`${k}: ${v}\r\n`);
+        }
+        const hdrBuf = Buffer.from(lines.join(""), "latin1");
+        const head = Buffer.alloc(8);
+        head.writeUInt32LE(bres.statusCode >>> 0, 0);
+        head.writeUInt32LE(hdrBuf.length, 4);
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.write(Buffer.concat([head, hdrBuf]));
+        bres.on("data", (d) => res.write(d));
+        bres.on("end", () => res.end());
+        bres.on("error", () => res.end());
+      },
+    );
+    breq.on("error", (e) => sendErrorFrame(String(e.code || e.message || "connect")));
+    res.on("close", () => breq.destroy());
+    if (body.length) breq.write(body);
+    breq.end();
+  });
+}
 
 // ---- Static file routing with Range + COOP/COEP headers ----
 function resolveStatic(urlPath) {
@@ -365,6 +523,10 @@ const srv = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
   if (urlPath === "/wv") {
     handleWvProxy(req, res);
+    return;
+  }
+  if (urlPath === "/uwr" && req.method === "POST") {
+    handleUwr(req, res);
     return;
   }
   if (urlPath === "/profile.json") {

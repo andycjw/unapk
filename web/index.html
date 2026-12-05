@@ -346,6 +346,8 @@ const fbColorTex = new Map();
 const unitTex = new Array(16).fill(0);
 let actUnit = 0, curFb = 0, curTex2d = 0, curAB = 0, curEB = 0;
 let fbShadow = null, fbShadowW = 0, fbShadowH = 0;
+let hostCapDepth = false;
+const disableFb0Depth = !!profile.disableFb0Depth;
 const dispW = profile.width || 720;
 const dispH = profile.height || 1280;
 const MVP0_ORTHO = new Float32Array([2/dispW,0,0,0, 0,2/dispH,0,0, 0,0,-1,0, -1,-1,0,1]);
@@ -545,9 +547,11 @@ function glDispatch(op, x, fv, pay) {
         }
         if (patched) gl.activeTexture(gl.TEXTURE0 + actUnit);
       }
-      if (curFb === 0) gl.disable(gl.DEPTH_TEST);
+      const quirkDepthOff = disableFb0Depth && curFb === 0 && hostCapDepth;
+      if (quirkDepthOff) gl.disable(gl.DEPTH_TEST);
       if (op === 31) gl.drawElements(x[0], x[1] | 0, x[2], x[3]);
       else gl.drawArrays(x[0], x[1] | 0, x[2] | 0);
+      if (quirkDepthOff) gl.enable(gl.DEPTH_TEST);
       if (patched) {
         const orig = glObjs.tex.get(attId) ?? null;
         for (let i = 0; i < patched.length; i++) {
@@ -590,8 +594,8 @@ function glDispatch(op, x, fv, pay) {
     case 47: gl.clearStencil(x[0] | 0); return; // CLEAR_STENCIL
     case 48: gl.viewport(x[0] | 0, x[1] | 0, x[2] | 0, x[3] | 0); return; // VIEWPORT
     case 49: gl.scissor(x[0] | 0, x[1] | 0, x[2] | 0, x[3] | 0); return; // SCISSOR
-    case 50: gl.enable(x[0]); return; // ENABLE
-    case 51: gl.disable(x[0]); return; // DISABLE
+    case 50: if (x[0] === gl.DEPTH_TEST) hostCapDepth = true; gl.enable(x[0]); return; // ENABLE
+    case 51: if (x[0] === gl.DEPTH_TEST) hostCapDepth = false; gl.disable(x[0]); return; // DISABLE
     case 52: gl.depthMask(!!x[0]); return; // DEPTH_MASK
     case 53: gl.depthFunc(x[0]); return; // DEPTH_FUNC
     case 54: gl.colorMask(!!x[0], !!x[1], !!x[2], !!x[3]); return; // COLOR_MASK

@@ -52,6 +52,7 @@ extern int open(const char *path, int flags, ...);
 extern ssize_t read(int fd, void *buf, size_t count);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int close(int fd);
+extern int rename(const char *oldpath, const char *newpath);
 extern void _exit(int status) __attribute__((noreturn));
 extern long lseek(int fd, long offset, int whence);
 extern int socket(int domain, int type, int protocol);
@@ -526,9 +527,10 @@ static void log_miss_locked(const char *tag, const char *cls, const char *name, 
     dprintf(2, "[jni-miss] %s\n", buf);
 }
 
-/* SharedPreferences KV store */
-static struct { char *k; char *v; int iv; int is_int; } prefs[128];
-static int nprefs = 0;
+/* SharedPreferences KV store (dynamically grown; type: 0=string/S, 1=int/I, 2=bool/B) */
+typedef struct { char *k; char *v; int iv; int type; } Pref;
+static Pref *prefs = NULL;
+static int nprefs = 0, prefs_cap = 0;
 
 /* Track UnityPlayer registered natives */
 typedef struct { const char *name; const char *sig; void *fnPtr; } JNINativeMethod;
@@ -768,18 +770,123 @@ static void *input_thread_fn(void *arg) {
     return NULL;
 }
 
+static int prefs_find_locked(const char *k) {
+    for (int i = 0; i < nprefs; i++) {
+        if (prefs[i].k && strcmp(prefs[i].k, k) == 0) return i;
+    }
+    return -1;
+}
+
+static Pref *prefs_slot_locked(const char *k) {
+    int idx = prefs_find_locked(k);
+    if (idx >= 0) return &prefs[idx];
+    if (nprefs >= prefs_cap) {
+        int ncap = prefs_cap ? prefs_cap * 2 : 64;
+        Pref *np = realloc(prefs, (size_t)ncap * sizeof(Pref));
+        if (!np) return NULL;
+        prefs = np;
+        prefs_cap = ncap;
+    }
+    Pref *p = &prefs[nprefs++];
+    p->k = strdup(k);
+    p->v = NULL;
+    p->iv = 0;
+    p->type = 0;
+    return p;
+}
+
+static void prefs_set_str_locked(const char *k, const char *v) {
+    if (!k) return;
+    Pref *p = prefs_slot_locked(k);
+    if (!p || !p->k) return;
+    free(p->v);
+    p->v = strdup(v ? v : "");
+    p->iv = 0;
+    p->type = 0;
+}
+
+static void prefs_set_int_locked(const char *k, int iv) {
+    if (!k) return;
+    Pref *p = prefs_slot_locked(k);
+    if (!p || !p->k) return;
+    free(p->v);
+    p->v = NULL;
+    p->iv = iv;
+    p->type = 1;
+}
+
+static void prefs_set_bool_locked(const char *k, int bv) {
+    if (!k) return;
+    Pref *p = prefs_slot_locked(k);
+    if (!p || !p->k) return;
+    free(p->v);
+    p->v = NULL;
+    p->iv = !!bv;
+    p->type = 2;
+}
+
+static void prefs_remove_locked(const char *k) {
+    if (!k) return;
+    int idx = prefs_find_locked(k);
+    if (idx < 0) return;
+    free(prefs[idx].k);
+    free(prefs[idx].v);
+    prefs[idx] = prefs[--nprefs];
+    prefs[nprefs].k = NULL;
+    prefs[nprefs].v = NULL;
+}
+
+static void prefs_clear_locked(void) {
+    for (int i = 0; i < nprefs; i++) {
+        free(prefs[i].k);
+        free(prefs[i].v);
+        prefs[i].k = NULL;
+        prefs[i].v = NULL;
+    }
+    nprefs = 0;
+}
+
+static void write_all_fd(int fd, const char *buf, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, buf, n);
+        if (w <= 0) break;
+        buf += w;
+        n -= (size_t)w;
+    }
+}
+
 static void save_prefs_locked(void) {
-    int fd = open(g_prefs_path, 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+    char tmp[264];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_prefs_path);
+    int fd = open(tmp, 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
     if (fd < 0) return;
     for (int i = 0; i < nprefs; i++) {
         if (!prefs[i].k) continue;
-        char line[1024];
-        int n;
-        if (prefs[i].is_int) n = snprintf(line, sizeof(line), "I\t%s\t%d\n", prefs[i].k, prefs[i].iv);
-        else n = snprintf(line, sizeof(line), "S\t%s\t%s\n", prefs[i].k, prefs[i].v ? prefs[i].v : "");
-        if (n > 0) write(fd, line, (size_t)n);
+        char numbuf[24];
+        const char *val;
+        char type;
+        if (prefs[i].type == 1) {
+            type = 'I';
+            snprintf(numbuf, sizeof(numbuf), "%d", prefs[i].iv);
+            val = numbuf;
+        } else if (prefs[i].type == 2) {
+            type = 'B';
+            numbuf[0] = prefs[i].iv ? '1' : '0';
+            numbuf[1] = 0;
+            val = numbuf;
+        } else {
+            type = 'S';
+            val = prefs[i].v ? prefs[i].v : "";
+        }
+        write_all_fd(fd, &type, 1);
+        write_all_fd(fd, "\t", 1);
+        write_all_fd(fd, prefs[i].k, strlen(prefs[i].k));
+        write_all_fd(fd, "\t", 1);
+        write_all_fd(fd, val, strlen(val));
+        write_all_fd(fd, "\n", 1);
     }
     close(fd);
+    rename(tmp, g_prefs_path);
 }
 static void load_prefs_locked(void) {
     const char *used = g_prefs_path;
@@ -789,35 +896,40 @@ static void load_prefs_locked(void) {
         fd = open(g_prefs_legacy_path, 0 /* O_RDONLY */);
     }
     if (fd < 0) return;
-    char buf[32768];
-    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    long sz = lseek(fd, 0, 2 /* SEEK_END */);
+    lseek(fd, 0, 0 /* SEEK_SET */);
+    if (sz <= 0) { close(fd); return; }
+    if (sz > 16 * 1024 * 1024) sz = 16 * 1024 * 1024;
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { close(fd); return; }
+    size_t got = 0;
+    while (got < (size_t)sz) {
+        ssize_t r = read(fd, buf + got, (size_t)sz - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
     close(fd);
-    if (r <= 0) return;
-    buf[r] = 0;
+    if (got == 0) { free(buf); return; }
+    buf[got] = 0;
     char *p = buf;
-    while (*p && nprefs < 128) {
+    while (*p) {
         char *nl = p;
         while (*nl && *nl != '\n') nl++;
         if (*nl) *nl++ = 0;
-        if ((p[0] == 'I' || p[0] == 'S') && p[1] == '\t') {
+        if ((p[0] == 'I' || p[0] == 'S' || p[0] == 'B') && p[1] == '\t') {
             char *k = p + 2;
             char *v = k;
             while (*v && *v != '\t') v++;
             if (*v == '\t') {
                 *v++ = 0;
-                prefs[nprefs].k = strdup(k);
-                if (p[0] == 'I') {
-                    prefs[nprefs].is_int = 1;
-                    prefs[nprefs].iv = (int)strtol(v, NULL, 10);
-                } else {
-                    prefs[nprefs].is_int = 0;
-                    prefs[nprefs].v = strdup(v);
-                }
-                nprefs++;
+                if (p[0] == 'I') prefs_set_int_locked(k, (int)strtol(v, NULL, 10));
+                else if (p[0] == 'B') prefs_set_bool_locked(k, (int)strtol(v, NULL, 10));
+                else prefs_set_str_locked(k, v);
             }
         }
         p = nl;
     }
+    free(buf);
     dprintf(2, "[prefs] loaded %d entries from %s\n", nprefs, used);
 }
 static void *(*fn_jniBridgeInvoke)(void *, void *, int64_t, void *, void *, void *) = NULL;
@@ -1964,27 +2076,31 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
     if (strstr(cls, "SharedPreferences$Editor") != NULL) {
         if (strcmp(name, "putString") == 0 && nargs >= 2) {
             JObj *k = get_obj(args[0].l), *v = get_obj(args[1].l);
-            if (k && k->utf8 && nprefs < 128) {
-                prefs[nprefs].k = strdup(k->utf8);
-                prefs[nprefs].v = v && v->utf8 ? strdup(v->utf8) : strdup("");
-                prefs[nprefs].is_int = 0;
-                nprefs++;
-            }
+            if (k && k->utf8) prefs_set_str_locked(k->utf8, v && v->utf8 ? v->utf8 : "");
             ref_inc_locked(target); res.l = target; return res;
         }
         if (strcmp(name, "putInt") == 0 && nargs >= 2) {
             JObj *k = get_obj(args[0].l);
-            if (k && k->utf8 && nprefs < 128) {
-                prefs[nprefs].k = strdup(k->utf8);
-                prefs[nprefs].iv = args[1].i;
-                prefs[nprefs].is_int = 1;
-                nprefs++;
-            }
+            if (k && k->utf8) prefs_set_int_locked(k->utf8, args[1].i);
+            ref_inc_locked(target); res.l = target; return res;
+        }
+        if (strcmp(name, "putBoolean") == 0 && nargs >= 2) {
+            JObj *k = get_obj(args[0].l);
+            if (k && k->utf8) prefs_set_bool_locked(k->utf8, args[1].z);
+            ref_inc_locked(target); res.l = target; return res;
+        }
+        if (strcmp(name, "remove") == 0 && nargs >= 1) {
+            JObj *k = get_obj(args[0].l);
+            if (k && k->utf8) prefs_remove_locked(k->utf8);
+            ref_inc_locked(target); res.l = target; return res;
+        }
+        if (strcmp(name, "clear") == 0) {
+            prefs_clear_locked();
             ref_inc_locked(target); res.l = target; return res;
         }
         if (strcmp(name, "commit") == 0) { save_prefs_locked(); res.z = 1; return res; }
         if (strcmp(name, "apply") == 0) { save_prefs_locked(); return res; }
-        if (strncmp(name, "put", 3) == 0 || strcmp(name, "remove") == 0 || strcmp(name, "clear") == 0) {
+        if (strncmp(name, "put", 3) == 0) {
             ref_inc_locked(target); res.l = target; return res;
         }
     }
@@ -1995,24 +2111,33 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         }
         if (strcmp(name, "getString") == 0 && nargs >= 2) {
             JObj *k = get_obj(args[0].l);
-            for (int i = nprefs - 1; i >= 0; i--) {
-                if (k && k->utf8 && strcmp(prefs[i].k, k->utf8) == 0 && !prefs[i].is_int) {
-                    res.l = mk_str_utf8_locked(prefs[i].v); return res;
-                }
+            int idx = (k && k->utf8) ? prefs_find_locked(k->utf8) : -1;
+            if (idx >= 0 && prefs[idx].type == 0) {
+                res.l = mk_str_utf8_locked(prefs[idx].v); return res;
             }
             ref_inc_locked(args[1].l); res.l = args[1].l; return res;
         }
         if (strcmp(name, "getInt") == 0 && nargs >= 2) {
             JObj *k = get_obj(args[0].l);
-            for (int i = nprefs - 1; i >= 0; i--) {
-                if (k && k->utf8 && strcmp(prefs[i].k, k->utf8) == 0 && prefs[i].is_int) {
-                    res.i = prefs[i].iv; return res;
-                }
+            int idx = (k && k->utf8) ? prefs_find_locked(k->utf8) : -1;
+            if (idx >= 0 && prefs[idx].type != 0) {
+                res.i = prefs[idx].iv; return res;
             }
             res.i = args[1].i; return res;
         }
-        if (strcmp(name, "getBoolean") == 0 && nargs >= 2) { res.z = args[1].z; return res; }
-        if (strcmp(name, "contains") == 0) { res.z = 0; return res; }
+        if (strcmp(name, "getBoolean") == 0 && nargs >= 2) {
+            JObj *k = get_obj(args[0].l);
+            int idx = (k && k->utf8) ? prefs_find_locked(k->utf8) : -1;
+            if (idx >= 0 && prefs[idx].type != 0) {
+                res.z = !!prefs[idx].iv; return res;
+            }
+            res.z = args[1].z; return res;
+        }
+        if (strcmp(name, "contains") == 0 && nargs >= 1) {
+            JObj *k = get_obj(args[0].l);
+            res.z = (k && k->utf8 && prefs_find_locked(k->utf8) >= 0) ? 1 : 0;
+            return res;
+        }
     }
 
     /* UnityPlayer methods */

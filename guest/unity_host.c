@@ -121,6 +121,8 @@ static void init_app_config(void) {
     if ((e = getenv("UNAPK_VER_CODE")) && *e) g_ver_code = (int)strtol(e, NULL, 10);
     if ((e = getenv("UNAPK_W")) && *e) { int v = (int)strtol(e, NULL, 10); if (v > 0 && v <= 8192) g_disp_w = v; }
     if ((e = getenv("UNAPK_H")) && *e) { int v = (int)strtol(e, NULL, 10); if (v > 0 && v <= 8192) g_disp_h = v; }
+    if ((e = getenv("UNAPK_FPS")) && *e) g_target_fps = (int)strtol(e, NULL, 10);
+    if (g_target_fps < 0 || g_target_fps > 120) g_target_fps = 60;
     if ((e = getenv("UNAPK_TB_PROBE")) && e[0] == '1') g_tb_probe = 1;
     snprintf(g_data_dir, sizeof(g_data_dir), "/data/user/0/%s", g_pkg);
     snprintf(g_files_dir, sizeof(g_files_dir), "%s/files", g_data_dir);
@@ -2536,8 +2538,8 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
     if (strcmp(name, "getDisplayMetrics") == 0) {
         void *r = alloc_obj_locked(OBJ_STUB, "android/util/DisplayMetrics", "dm");
         JObj *o = get_obj(r);
-        obj_set_u64_locked(o, "widthPixels", 720);
-        obj_set_u64_locked(o, "heightPixels", 1280);
+        obj_set_u64_locked(o, "widthPixels", (uint64_t)g_disp_w);
+        obj_set_u64_locked(o, "heightPixels", (uint64_t)g_disp_h);
         obj_set_u64_locked(o, "densityDpi", 480);
         obj_set_f32_locked(o, "density", 3.0f);
         obj_set_f32_locked(o, "scaledDensity", 3.0f);
@@ -2548,15 +2550,15 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
     if (strcmp(name, "getConfiguration") == 0) {
         void *r = alloc_obj_locked(OBJ_STUB, "android/content/res/Configuration", "cfg");
         JObj *o = get_obj(r);
-        obj_set_u64_locked(o, "orientation", 1);
+        obj_set_u64_locked(o, "orientation", (uint64_t)((g_disp_w > g_disp_h) ? 2 : 1));
         obj_set_u64_locked(o, "densityDpi", 480);
         res.l = r; return res;
     }
     if (strcmp(name, "getMetrics") == 0 || strcmp(name, "getRealMetrics") == 0) {
         if (nargs >= 1) {
             JObj *dm = get_obj(args[0].l);
-            obj_set_u64_locked(dm, "widthPixels", 720);
-            obj_set_u64_locked(dm, "heightPixels", 1280);
+            obj_set_u64_locked(dm, "widthPixels", (uint64_t)g_disp_w);
+            obj_set_u64_locked(dm, "heightPixels", (uint64_t)g_disp_h);
             obj_set_u64_locked(dm, "densityDpi", 480);
             obj_set_f32_locked(dm, "density", 3.0f);
             obj_set_f32_locked(dm, "scaledDensity", 3.0f);
@@ -2565,7 +2567,7 @@ static jvalue dispatch_method_locked(void *target, void *mid, const jvalue *args
         }
         return res;
     }
-    if (strcmp(name, "getRefreshRate") == 0) { res.f = 60.0f; return res; }
+    if (strcmp(name, "getRefreshRate") == 0) { res.f = (g_target_fps > 0) ? (float)g_target_fps : 60.0f; return res; }
     if (strcmp(name, "getRotation") == 0) { res.i = 0; return res; }
     if (strcmp(name, "checkCallingOrSelfPermission") == 0 || strcmp(name, "checkSelfPermission") == 0) {
         res.i = 0; return res;
@@ -3708,9 +3710,6 @@ int main(int argc, char **argv, char **envp) {
         fn_nativeFocusChanged(&g_jni_env, g_unity_player, 1);
     }
 
-    const char *fps_env = getenv("UNAPK_FPS");
-    if (fps_env && *fps_env) g_target_fps = (int)strtol(fps_env, NULL, 10);
-    if (g_target_fps < 0 || g_target_fps > 120) g_target_fps = 60;
     void (*fn_set_tfr)(int) = NULL;
     void (*fn_set_vs)(int) = NULL;
     int fps_icalls_resolved = 0;

@@ -13,6 +13,7 @@ enum { JOK_CLS = 1, JOK_OBJ = 2, JOK_STR = 3, JOK_BARR = 4, JOK_MID = 5 };
 typedef struct {
     int kind;
     int is_global;
+    int slot; /* index into g_jni_objs, or -1 if not table-tracked */
     char *s1; /* class name / utf8 string / method name */
     char *s2; /* method sig */
     char *s3; /* declaring class for method */
@@ -31,9 +32,13 @@ typedef struct {
 #endif
 
 static JObj *g_jni_objs[HOST_JNI_MAX_OBJS];
-static int g_jni_nobjs = 0;
-static JObj *g_jni_cls_cache[64];
-static int g_jni_ncls = 0;
+static int g_jni_nobjs = 0;    /* live object count (ka3d prints this as [fdbg] nobjs=) */
+static int g_jni_hiwater = 0;  /* append end of g_jni_objs; slots before it may be live or free */
+static int g_jni_freehead = -1; /* head of free-slot chain; a free slot holds (JObj *)(long)next_idx, chain ends at -1 */
+static JObj **g_jni_cls_cache = NULL;
+static int g_jni_ncls = 0, g_jni_cls_cap = 0;
+static JObj **g_jni_mid_cache = NULL;
+static int g_jni_nmids = 0, g_jni_mid_cap = 0;
 static host_mutex_t g_jni_mtx;
 static HostJniHooks g_jni_hooks;
 
@@ -42,17 +47,62 @@ static void *g_java_vm;
 static void *g_jni_table[256];
 static void *g_vm_table[16];
 
-static JObj *jni_mk_obj(int kind, const char *s1, const char *s2, const char *s3) {
+/* Caller must hold g_jni_mtx. */
+static JObj *jni_mk_obj_locked(int kind, const char *s1, const char *s2, const char *s3) {
     JObj *o = (JObj *)calloc(1, sizeof(JObj));
     if (!o) return NULL;
     o->kind = kind;
+    o->slot = -1;
     if (s1) o->s1 = strdup(s1);
     if (s2) o->s2 = strdup(s2);
     if (s3) o->s3 = strdup(s3);
+    int slot = -1;
+    if (g_jni_freehead >= 0) {
+        slot = g_jni_freehead;
+        g_jni_freehead = (int)(long)g_jni_objs[slot];
+    } else if (g_jni_hiwater < HOST_JNI_MAX_OBJS) {
+        slot = g_jni_hiwater++;
+    }
+    if (slot >= 0) {
+        g_jni_objs[slot] = o;
+        o->slot = slot;
+    }
+    g_jni_nobjs++;
+    return o;
+}
+
+static JObj *jni_mk_obj(int kind, const char *s1, const char *s2, const char *s3) {
     HOST_MTX_LOCK(g_jni_mtx);
-    if (g_jni_nobjs < HOST_JNI_MAX_OBJS) g_jni_objs[g_jni_nobjs++] = o;
+    JObj *o = jni_mk_obj_locked(kind, s1, s2, s3);
     HOST_MTX_UNLOCK(g_jni_mtx);
     return o;
+}
+
+/* Atomically validates and reclaims a heap JObj's table slot, then frees it.
+ * want_global: 0 for DeleteLocalRef (object must be non-global), 1 for
+ * DeleteGlobalRef (object must be global; is_global is cleared in the same
+ * critical section). If the slot-occupant or global-state validation fails
+ * (duplicate/concurrent delete, or a stack JObj aliasing a slot index),
+ * nothing is freed. Memory is released outside the lock. */
+static void hjni_free_obj(JObj *j, int want_global) {
+    if (!j) return;
+    int owned = 0;
+    HOST_MTX_LOCK(g_jni_mtx);
+    if (j->slot >= 0 && j->slot < HOST_JNI_MAX_OBJS && g_jni_objs[j->slot] == j &&
+        (want_global ? j->is_global : !j->is_global)) {
+        j->is_global = 0;
+        g_jni_objs[j->slot] = (JObj *)(long)g_jni_freehead;
+        g_jni_freehead = j->slot;
+        if (g_jni_nobjs > 0) g_jni_nobjs--;
+        owned = 1;
+    }
+    HOST_MTX_UNLOCK(g_jni_mtx);
+    if (!owned) return;
+    if (j->s1) free(j->s1);
+    if (j->s2) free(j->s2);
+    if (j->s3) free(j->s3);
+    if (j->bytes) free(j->bytes);
+    free(j);
 }
 
 static void *jni_mk_str(const char *s) { return jni_mk_obj(JOK_STR, s ? s : "", NULL, NULL); }
@@ -67,14 +117,17 @@ static void *jni_mk_cls(const char *nm) {
             return r;
         }
     }
-    HOST_MTX_UNLOCK(g_jni_mtx);
-    JObj *c = jni_mk_obj(JOK_CLS, nm, NULL, NULL);
+    if (g_jni_ncls >= g_jni_cls_cap) {
+        int ncap = g_jni_cls_cap ? g_jni_cls_cap * 2 : 64;
+        JObj **nc = (JObj **)realloc(g_jni_cls_cache, (size_t)ncap * sizeof(JObj *));
+        if (nc) { g_jni_cls_cache = nc; g_jni_cls_cap = ncap; }
+    }
+    JObj *c = jni_mk_obj_locked(JOK_CLS, nm, NULL, NULL);
     if (c) {
         c->is_global = 1;
-        HOST_MTX_LOCK(g_jni_mtx);
-        if (g_jni_ncls < 64) g_jni_cls_cache[g_jni_ncls++] = c;
-        HOST_MTX_UNLOCK(g_jni_mtx);
+        if (g_jni_ncls < g_jni_cls_cap) g_jni_cls_cache[g_jni_ncls++] = c;
     }
+    HOST_MTX_UNLOCK(g_jni_mtx);
     return c;
 }
 
@@ -105,12 +158,19 @@ static uint8_t hjni_ExceptionCheck(void *e) { (void)e; return 0; }
 static int32_t hjni_PushLocalFrame(void *e, int32_t c) { (void)e; (void)c; return 0; }
 static void *hjni_PopLocalFrame(void *e, void *r) { (void)e; return r; }
 static void *hjni_NewGlobalRef(void *e, void *o) { (void)e; if (o) ((JObj *)o)->is_global = 1; return o; }
-static void hjni_DeleteGlobalRef(void *e, void *o) { (void)e; (void)o; }
+static void hjni_DeleteGlobalRef(void *e, void *o) {
+    (void)e;
+    JObj *j = (JObj *)o;
+    if (!j || j->kind == JOK_CLS || j->kind == JOK_MID || j->slot < 0) return;
+    if (j->slot >= HOST_JNI_MAX_OBJS || g_jni_objs[j->slot] != j) return;
+    hjni_free_obj(j, 1);
+}
 static void hjni_DeleteLocalRef(void *e, void *o) {
     (void)e;
     JObj *j = (JObj *)o;
-    if (!j || j->is_global || j->kind != JOK_BARR) return;
-    if (j->bytes) { free(j->bytes); j->bytes = NULL; j->len = 0; }
+    if (!j || j->kind == JOK_CLS || j->kind == JOK_MID || j->slot < 0) return;
+    if (j->slot >= HOST_JNI_MAX_OBJS || g_jni_objs[j->slot] != j) return;
+    hjni_free_obj(j, 0);
 }
 static uint8_t hjni_IsSameObject(void *e, void *a, void *b) { (void)e; return a == b ? 1 : 0; }
 static void *hjni_NewLocalRef(void *e, void *o) { (void)e; return o; }
@@ -132,7 +192,38 @@ static uint8_t hjni_IsInstanceOf(void *e, void *o, void *c) { (void)e; (void)o; 
 static void *hjni_GetMethodID(void *e, void *c, const char *nm, const char *sig) {
     (void)e;
     JObj *cl = (JObj *)c;
-    return jni_mk_obj(JOK_MID, nm ? nm : "", sig ? sig : "", (cl && cl->s1) ? cl->s1 : "?");
+    const char *cn = (cl && cl->s1) ? cl->s1 : "?";
+    if (!nm) nm = "";
+    if (!sig) sig = "";
+    HOST_MTX_LOCK(g_jni_mtx);
+    for (int i = 0; i < g_jni_nmids; i++) {
+        JObj *m = g_jni_mid_cache[i];
+        if (m->s1 && m->s2 && m->s3 &&
+            strcmp(m->s1, nm) == 0 && strcmp(m->s2, sig) == 0 && strcmp(m->s3, cn) == 0) {
+            HOST_MTX_UNLOCK(g_jni_mtx);
+            return m;
+        }
+    }
+    if (g_jni_nmids >= g_jni_mid_cap) {
+        int ncap = g_jni_mid_cap ? g_jni_mid_cap * 2 : 256;
+        JObj **nc = (JObj **)realloc(g_jni_mid_cache, (size_t)ncap * sizeof(JObj *));
+        if (nc) { g_jni_mid_cache = nc; g_jni_mid_cap = ncap; }
+    }
+    JObj *m = NULL;
+    if (g_jni_nmids < g_jni_mid_cap) {
+        m = jni_mk_obj_locked(JOK_MID, nm, sig, cn);
+        if (m) {
+            m->is_global = 1;
+            g_jni_mid_cache[g_jni_nmids++] = m;
+        }
+    }
+    HOST_MTX_UNLOCK(g_jni_mtx);
+    /* OOM fallback: non-interned MID (never freed, but bounded by distinct methods). */
+    if (!m) {
+        m = jni_mk_obj(JOK_MID, nm, sig, cn);
+        if (m) m->is_global = 1;
+    }
+    return m;
 }
 
 static void *hjni_NewObjectV(void *e, void *cls, void *mid, va_list ap) {

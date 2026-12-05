@@ -19,6 +19,7 @@ extern size_t strlen(const char *s);
 extern int strcmp(const char *a, const char *b);
 extern int strncmp(const char *a, const char *b, size_t n);
 extern char *getenv(const char *name);
+extern long strtol(const char *s, char **end, int base);
 extern int dprintf(int fd, const char *fmt, ...);
 extern int socket(int domain, int type, int protocol);
 extern int connect(int fd, const void *addr, uint32_t addrlen);
@@ -178,6 +179,7 @@ enum {
     OP_UNI_1IV = 92, OP_UNI_2IV = 93, OP_UNI_3IV = 94, OP_UNI_4IV = 95,
     OP_UNI_1FV = 96, OP_UNI_2FV = 97, OP_UNI_3FV = 98, OP_UNI_4FV = 99,
     OP_UNI_MAT2 = 100, OP_UNI_MAT3 = 101, OP_UNI_MAT4 = 102,
+    OP_DRAW_ELEMS_INST = 103, OP_DRAW_ARRAYS_INST = 104, OP_VERTEX_ATTRIB_DIVISOR = 105,
 };
 
 /* Guest-side GL state cache to suppress redundant per-draw calls before vsock */
@@ -543,15 +545,13 @@ const uint8_t *glGetString(uint32_t name) {
             "GL_OES_compressed_ETC1_RGB8_texture "
             "GL_KHR_texture_compression_astc_ldr "
             "GL_EXT_sRGB GL_EXT_sRGB_write_control "
-            "GL_EXT_draw_buffers GL_EXT_multisampled_render_to_texture "
+            "GL_EXT_draw_buffers "
             "GL_EXT_color_buffer_float GL_EXT_color_buffer_half_float "
             "GL_EXT_shader_texture_lod GL_EXT_shadow_samplers "
             "GL_APPLE_texture_max_level GL_EXT_texture_storage "
-            "GL_EXT_disjoint_timer_query GL_EXT_occlusion_query_boolean "
             "GL_NV_pack_subimage GL_EXT_unpack_subimage "
-            "GL_KHR_debug GL_EXT_debug_marker "
             "GL_EXT_robustness GL_EXT_texture_filter_anisotropic "
-            "GL_OES_texture_3D GL_EXT_texture_rg GL_EXT_texture_float "
+            "GL_EXT_texture_rg GL_EXT_texture_float "
             "GL_EXT_texture_half_float GL_EXT_render_snorm "
             "GL_KHR_parallel_shader_compile GL_EXT_instanced_arrays"
         );
@@ -564,8 +564,45 @@ const uint8_t *glGetStringi(uint32_t name, uint32_t index) {
     return (const uint8_t *)"";
 }
 
+/* Default framebuffer dimensions for viewport/scissor queries before the
+ * first glViewport/glScissor call. Parsed once from UNAPK_W/UNAPK_H. */
+static int g_defw = 0, g_defh = 0;
+static void def_dims(void) {
+    if (g_defw > 0) return;
+    int w = 720, h = 1280;
+    const char *e = getenv("UNAPK_W");
+    if (e && *e) { long v = strtol(e, NULL, 10); if (v > 0 && v < 65536) w = (int)v; }
+    e = getenv("UNAPK_H");
+    if (e && *e) { long v = strtol(e, NULL, 10); if (v > 0 && v < 65536) h = (int)v; }
+    g_defw = w; g_defh = h;
+}
+
 void glGetIntegerv(uint32_t pname, int32_t *data) {
     if (!data) return;
+    /* Multi-element queries: viewport/scissor report the env-sized defaults
+     * until first use (negative width is illegal GL, so st_vp[2] < 0 means unset). */
+    if (pname == 0x0BA2) { /* GL_VIEWPORT */
+        def_dims();
+        int set = st_vp[2] >= 0;
+        data[0] = set ? st_vp[0] : 0;
+        data[1] = set ? st_vp[1] : 0;
+        data[2] = set ? st_vp[2] : g_defw;
+        data[3] = set ? st_vp[3] : g_defh;
+        return;
+    }
+    if (pname == 0x0C10) { /* GL_SCISSOR_BOX */
+        def_dims();
+        int set = st_sc[2] >= 0;
+        data[0] = set ? st_sc[0] : 0;
+        data[1] = set ? st_sc[1] : 0;
+        data[2] = set ? st_sc[2] : g_defw;
+        data[3] = set ? st_sc[3] : g_defh;
+        return;
+    }
+    if (pname == 0x0D3A) { /* GL_MAX_VIEWPORT_DIMS */
+        data[0] = 4096; data[1] = 4096;
+        return;
+    }
     int32_t v = 8;
     switch (pname) {
         case 0x0D33: v = 16384; break;
@@ -587,7 +624,16 @@ void glGetIntegerv(uint32_t pname, int32_t *data) {
         case 0x821C: v = 0; break;
         case 0x8824: v = 4; break;
         case 0x8CDF: v = 4; break;
-        case 0x8CA6: v = 0; break;
+        /* Tracked bindings: 0xffffffffu is the internal not-yet-bound sentinel;
+         * the true GL default binding in each case is 0. */
+        case 0x8CA6: v = (st_fb == 0xffffffffu) ? 0 : (int32_t)st_fb; break;          /* GL_FRAMEBUFFER_BINDING */
+        case 0x8B8D: v = (st_prog == 0xffffffffu) ? 0 : (int32_t)st_prog; break;      /* GL_CURRENT_PROGRAM */
+        case 0x8894: v = (st_ab == 0xffffffffu) ? 0 : (int32_t)st_ab; break;          /* GL_ARRAY_BUFFER_BINDING */
+        case 0x8895: v = (st_eb == 0xffffffffu) ? 0 : (int32_t)st_eb; break;          /* GL_ELEMENT_ARRAY_BUFFER_BINDING */
+        case 0x84E0: v = 0x84C0 + (int32_t)st_act_unit; break;                        /* GL_ACTIVE_TEXTURE (enum, not unit index) */
+        case 0x8069: v = (st_act_unit < 16 && st_tex2d[st_act_unit] != 0xffffffffu)   /* GL_TEXTURE_BINDING_2D */
+                         ? (int32_t)st_tex2d[st_act_unit] : 0; break;
+        case 0x0CF5: v = g_unpack_align; break;                                       /* GL_UNPACK_ALIGNMENT */
         default: v = 8; break;
     }
     *data = v;
@@ -987,14 +1033,27 @@ void glDrawArrays(uint32_t m, int32_t f, int32_t c) {
 }
 void glDrawElementsInstanced(uint32_t m, int32_t c, uint32_t t, const void *idx, int32_t ic) {
     __atomic_fetch_add(&stat_draws, 1, __ATOMIC_RELAXED);
-    emit_x4(OP_DRAW_ELEMS, m, (uint32_t)c, t, (uint32_t)(uintptr_t)idx);
-    (void)ic;
+    emit_x5(OP_DRAW_ELEMS_INST, m, (uint32_t)c, t, (uint32_t)(uintptr_t)idx, (uint32_t)ic);
+}
+void glDrawElementsInstancedEXT(uint32_t m, int32_t c, uint32_t t, const void *idx, int32_t ic) {
+    glDrawElementsInstanced(m, c, t, idx, ic);
+}
+void glDrawElementsInstancedANGLE(uint32_t m, int32_t c, uint32_t t, const void *idx, int32_t ic) {
+    glDrawElementsInstanced(m, c, t, idx, ic);
 }
 void glDrawArraysInstanced(uint32_t m, int32_t f, int32_t c, int32_t ic) {
     __atomic_fetch_add(&stat_draws, 1, __ATOMIC_RELAXED);
-    emit_x3(OP_DRAW_ARRAYS, m, (uint32_t)f, (uint32_t)c);
-    (void)ic;
+    emit_x4(OP_DRAW_ARRAYS_INST, m, (uint32_t)f, (uint32_t)c, (uint32_t)ic);
 }
+void glDrawArraysInstancedEXT(uint32_t m, int32_t f, int32_t c, int32_t ic) {
+    glDrawArraysInstanced(m, f, c, ic);
+}
+void glDrawArraysInstancedANGLE(uint32_t m, int32_t f, int32_t c, int32_t ic) {
+    glDrawArraysInstanced(m, f, c, ic);
+}
+void glVertexAttribDivisor(uint32_t idx, uint32_t div) { emit_x2(OP_VERTEX_ATTRIB_DIVISOR, idx, div); }
+void glVertexAttribDivisorEXT(uint32_t idx, uint32_t div) { glVertexAttribDivisor(idx, div); }
+void glVertexAttribDivisorANGLE(uint32_t idx, uint32_t div) { glVertexAttribDivisor(idx, div); }
 
 /* ---- Textures ---- */
 void glTexImage2D(uint32_t target, int32_t lvl, int32_t ifmt, int32_t w, int32_t h, int32_t b, uint32_t fmt, uint32_t ty, const void *p) {

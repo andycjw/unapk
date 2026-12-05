@@ -8,6 +8,7 @@ import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -46,6 +47,7 @@ const WV_ALLOW_HOSTS = new Set([
 ]);
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const gzCache = new Map();
+const gzipAsync = promisify(zlib.gzip);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -519,7 +521,7 @@ async function handleWvProxy(req, res) {
   }
 }
 
-const srv = http.createServer((req, res) => {
+const srv = http.createServer(async (req, res) => {
   const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
   if (urlPath === "/wv") {
     handleWvProxy(req, res);
@@ -574,11 +576,19 @@ const srv = http.createServer((req, res) => {
   }
   if (wantsGzip) {
     const cacheKey = `${full}:${st.size}:${Math.floor(st.mtimeMs)}`;
-    let gz = gzCache.get(cacheKey);
-    if (!gz) {
+    let gzP = gzCache.get(cacheKey);
+    if (!gzP) {
       if (gzCache.size > 32) gzCache.clear();
-      gz = zlib.gzipSync(fs.readFileSync(full), { level: 6 });
-      gzCache.set(cacheKey, gz);
+      gzP = fs.promises.readFile(full).then((data) => gzipAsync(data, { level: 6 }));
+      gzCache.set(cacheKey, gzP);
+      gzP.catch(() => gzCache.delete(cacheKey)); /* transient failures must not stick */
+    }
+    let gz;
+    try {
+      gz = await gzP;
+    } catch {
+      res.writeHead(500, ISOLATE_HEADERS);
+      return res.end("gzip error");
     }
     const gzHeaders = { ...baseHeaders, "Content-Encoding": "gzip", "Content-Length": String(gz.length) };
     if (req.method === "HEAD") {

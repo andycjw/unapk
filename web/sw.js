@@ -55,17 +55,17 @@ function makeRangeCacheKey(url, range) {
   return u.href;
 }
 
-function buildRangeResponse(buf, headers) {
+function buildRangeResponse(body, headers, len) {
   const out = new Headers();
   for (const k of ["content-type", "content-range", "etag", "accept-ranges", "cache-control"]) {
     const v = headers.get(k);
     if (v) out.set(k, v);
   }
-  out.set("content-length", String(buf.byteLength));
+  if (len != null) out.set("content-length", String(len));
   out.set("cross-origin-opener-policy", "same-origin");
   out.set("cross-origin-embedder-policy", "require-corp");
   out.set("cross-origin-resource-policy", "same-origin");
-  return new Response(buf, { status: 206, statusText: "Partial Content", headers: out });
+  return new Response(body, { status: 206, statusText: "Partial Content", headers: out });
 }
 
 async function handleRange(req, url, range) {
@@ -73,9 +73,7 @@ async function handleRange(req, url, range) {
   const key = makeRangeCacheKey(url, range);
   const hit = await cache.match(key);
   if (hit) {
-    const buf = await hit.arrayBuffer();
-    const res = buildRangeResponse(buf, hit.headers);
-    return res;
+    return buildRangeResponse(hit.body, hit.headers, hit.headers.get("content-length"));
   }
   const net = await fetch(req);
   if (net.status === 206) {
@@ -88,11 +86,11 @@ async function handleRange(req, url, range) {
     }
     storeHeaders.set("content-length", String(buf.byteLength));
     try {
-      await cache.put(key, new Response(buf.slice(0), { status: 200, headers: storeHeaders }));
+      await cache.put(key, new Response(buf, { status: 200, headers: storeHeaders }));
     } catch {
       // QuotaExceededError or private browsing — still return the network response
     }
-    return buildRangeResponse(buf, net.headers);
+    return buildRangeResponse(buf, net.headers, buf.byteLength);
   }
   return net;
 }

@@ -427,7 +427,25 @@ function glBindBuf(tgt, id) {
   if (tgt === 0x8892) curAB = id; else curEB = id;
 }
 
-function glDispatch(op, x, fv, pay) {
+// Zero-alloc uniform upload plumbing: bufI32/bufF32 alias the GLES stream buffer
+// (rebound inside handleGlesConn whenever it regrows) so UNI vector/matrix ops can
+// use WebGL2 typed-array offset overloads instead of per-call view construction.
+let bufI32 = null, bufF32 = null;
+let uniScr = new Uint8Array(1024);
+let uniScrI = new Int32Array(uniScr.buffer);
+let uniScrF = new Float32Array(uniScr.buffer);
+function uniAlignedCopy(pay) {
+  if (pay.byteLength > uniScr.length) {
+    let cap = uniScr.length;
+    while (cap < pay.byteLength) cap <<= 1;
+    uniScr = new Uint8Array(cap);
+    uniScrI = new Int32Array(uniScr.buffer);
+    uniScrF = new Float32Array(uniScr.buffer);
+  }
+  uniScr.set(pay);
+}
+
+function glDispatch(op, x, fv, pay, p, pl) {
   glStats.calls++;
   if (gldbg) opHist[op]++;
   switch (op) {
@@ -677,23 +695,26 @@ function glDispatch(op, x, fv, pay) {
         case 89: gl.uniform2f(loc, fv[0], fv[1]); return;
         case 90: gl.uniform3f(loc, fv[0], fv[1], fv[2]); return;
         case 91: gl.uniform4f(loc, fv[0], fv[1], fv[2], fv[3]); return;
-        case 92: gl.uniform1iv(loc, (pay.byteOffset & 3) === 0 ? new Int32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Int32Array(pay.slice().buffer)); return;
-        case 93: gl.uniform2iv(loc, (pay.byteOffset & 3) === 0 ? new Int32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Int32Array(pay.slice().buffer)); return;
-        case 94: gl.uniform3iv(loc, (pay.byteOffset & 3) === 0 ? new Int32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Int32Array(pay.slice().buffer)); return;
-        case 95: gl.uniform4iv(loc, (pay.byteOffset & 3) === 0 ? new Int32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Int32Array(pay.slice().buffer)); return;
-        case 96: gl.uniform1fv(loc, (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer)); return;
-        case 97: gl.uniform2fv(loc, (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer)); return;
-        case 98: gl.uniform3fv(loc, (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer)); return;
-        case 99: gl.uniform4fv(loc, (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer)); return;
-        case 100: gl.uniformMatrix2fv(loc, !!x[1], (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer)); return;
-        case 101: gl.uniformMatrix3fv(loc, !!x[1], (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer)); return;
+        case 92: { if ((p & 3) === 0) gl.uniform1iv(loc, bufI32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform1iv(loc, uniScrI, 0, pl >> 2); } return; }
+        case 93: { if ((p & 3) === 0) gl.uniform2iv(loc, bufI32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform2iv(loc, uniScrI, 0, pl >> 2); } return; }
+        case 94: { if ((p & 3) === 0) gl.uniform3iv(loc, bufI32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform3iv(loc, uniScrI, 0, pl >> 2); } return; }
+        case 95: { if ((p & 3) === 0) gl.uniform4iv(loc, bufI32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform4iv(loc, uniScrI, 0, pl >> 2); } return; }
+        case 96: { if ((p & 3) === 0) gl.uniform1fv(loc, bufF32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform1fv(loc, uniScrF, 0, pl >> 2); } return; }
+        case 97: { if ((p & 3) === 0) gl.uniform2fv(loc, bufF32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform2fv(loc, uniScrF, 0, pl >> 2); } return; }
+        case 98: { if ((p & 3) === 0) gl.uniform3fv(loc, bufF32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform3fv(loc, uniScrF, 0, pl >> 2); } return; }
+        case 99: { if ((p & 3) === 0) gl.uniform4fv(loc, bufF32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniform4fv(loc, uniScrF, 0, pl >> 2); } return; }
+        case 100: { if ((p & 3) === 0) gl.uniformMatrix2fv(loc, !!x[1], bufF32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniformMatrix2fv(loc, !!x[1], uniScrF, 0, pl >> 2); } return; }
+        case 101: { if ((p & 3) === 0) gl.uniformMatrix3fv(loc, !!x[1], bufF32, p >> 2, pl >> 2); else { uniAlignedCopy(pay); gl.uniformMatrix3fv(loc, !!x[1], uniScrF, 0, pl >> 2); } return; }
         case 102: {
-          let d = (pay.byteOffset & 3) === 0 ? new Float32Array(pay.buffer, pay.byteOffset, pay.byteLength >> 2) : new Float32Array(pay.slice().buffer);
-          let bad = d.length !== 16;
+          const aligned = (p & 3) === 0;
+          if (!aligned) uniAlignedCopy(pay);
+          const vw = aligned ? bufF32 : uniScrF;
+          const eo = aligned ? p >> 2 : 0;
+          let bad = (pl >> 2) !== 16;
           if (!bad) {
             let allZero = true;
             for (let i = 0; i < 16; i++) {
-              const v = d[i];
+              const v = vw[eo + i];
               if (!isFinite(v)) { bad = true; break; }
               if (v !== 0) allZero = false;
             }
@@ -701,9 +722,10 @@ function glDispatch(op, x, fv, pay) {
           }
           if (bad) {
             const nm = locName.get(x[0]) || "";
-            d = nm.includes("GUIClipTexture") ? CLIP0_SCALE : MVP0_ORTHO;
+            gl.uniformMatrix4fv(loc, !!x[1], nm.includes("GUIClipTexture") ? CLIP0_SCALE : MVP0_ORTHO);
+          } else {
+            gl.uniformMatrix4fv(loc, !!x[1], vw, eo, 16);
           }
-          gl.uniformMatrix4fv(loc, !!x[1], d);
           return;
         }
       }
@@ -718,6 +740,8 @@ async function handleGlesConn(conn) {
   let buf = new Uint8Array(65536);
   let bufLen = 0;
   let dv = new DataView(buf.buffer);
+  bufI32 = new Int32Array(buf.buffer);
+  bufF32 = new Float32Array(buf.buffer);
   const x = new Uint32Array(8);
   const fv = new Float32Array(4);
   const reader = conn.readable.getReader();
@@ -733,6 +757,8 @@ async function handleGlesConn(conn) {
         nb.set(buf.subarray(0, bufLen));
         buf = nb;
         dv = new DataView(buf.buffer);
+        bufI32 = new Int32Array(buf.buffer);
+        bufF32 = new Float32Array(buf.buffer);
       }
       buf.set(value, bufLen);
       bufLen = need;
@@ -755,7 +781,7 @@ async function handleGlesConn(conn) {
         if (hasPay) p += 4;
         const pay = pl > 0 ? buf.subarray(p, p + pl) : EMPTY_U8;
         off = p + pl;
-        try { glDispatch(op, x, fv, pay); }
+        try { glDispatch(op, x, fv, pay, p, pl); }
         catch (err) {
           glStats.exceptions++;
           if (glStats.exceptions <= 10) log(`[gl] op#${op} threw ${err}`);
@@ -1004,7 +1030,7 @@ async function handleAudioConn(conn) {
   const MAX_BATCH = 2048;
   let batchTarget = MAX_BATCH;
   let batchCh = 0, batchRate = 0, batchPos = 0, batchData = null;
-  let rsHist = null, rsPos = 1.0;
+  let rsPos = 1.0, outBufs = null;
   const flushBatch = () => {
     if (!batchData || batchPos <= 0) return;
     const ac = audioCtx || ensureAudioContext(batchRate);
@@ -1013,27 +1039,30 @@ async function handleAudioConn(conn) {
       if (ac.sampleRate === batchRate) {
         ab = ac.createBuffer(batchCh, batchPos, batchRate);
         for (let c = 0; c < batchCh; c++) {
-          ab.copyToChannel(batchPos === batchData[c].length ? batchData[c] : batchData[c].subarray(0, batchPos), c);
+          ab.copyToChannel(batchData[c].subarray(3, 3 + batchPos), c);
         }
       } else {
         // Continuous 4-point Catmull-Rom resampling into ac.sampleRate so
         // AudioBufferSourceNode runs 1:1 with zero boundary clicks or aliasing.
+        // batchData[c] is the virtual sample array: [0..2] carry-over history,
+        // batch frames at [3+k] — zero allocation in the steady state.
         const n = batchPos;
         const step = batchRate / ac.sampleRate;
-        const maxOut = Math.ceil((n + 1 - rsPos) / step) + 2;
-        const outBufs = Array.from({ length: batchCh }, () => new Float32Array(maxOut));
+        const needCap = Math.ceil(batchTarget * (ac.sampleRate / batchRate)) + 8;
+        if (!outBufs || outBufs.length !== batchCh || outBufs[0].length < needCap) {
+          const cap = Math.max(needCap, outBufs && outBufs[0] ? outBufs[0].length : 0);
+          outBufs = Array.from({ length: batchCh }, () => new Float32Array(cap));
+        }
         let outLen = 0;
         let nextPos = rsPos;
         for (let c = 0; c < batchCh; c++) {
-          const h = rsHist[c];
           const src = batchData[c];
           const out = outBufs[c];
           let p = rsPos, k = 0;
-          const samp = (idx) => (idx < 3 ? h[idx] : src[idx - 3]);
           while (p < n + 1) {
             const i = p | 0;
             const f = p - i;
-            const y0 = samp(i - 1), y1 = samp(i), y2 = samp(i + 1), y3 = samp(i + 2);
+            const y0 = src[i - 1], y1 = src[i], y2 = src[i + 1], y3 = src[i + 2];
             const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
             const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
             const a2 = -0.5 * y0 + 0.5 * y2;
@@ -1043,7 +1072,7 @@ async function handleAudioConn(conn) {
           }
           outLen = k;
           nextPos = p - n;
-          h[0] = samp(n); h[1] = samp(n + 1); h[2] = samp(n + 2);
+          src.copyWithin(0, n, n + 3);
         }
         rsPos = nextPos;
         if (outLen > 0) {
@@ -1108,8 +1137,8 @@ async function handleAudioConn(conn) {
           batchCh = ch;
           batchRate = rate;
           batchTarget = rate <= 24000 ? 1024 : MAX_BATCH;
-          batchData = Array.from({ length: ch }, () => new Float32Array(batchTarget));
-          rsHist = Array.from({ length: ch }, () => new Float32Array(3));
+          batchData = Array.from({ length: ch }, () => new Float32Array(batchTarget + 3));
+          outBufs = null;
           rsPos = 1.0;
         }
 
@@ -1121,7 +1150,7 @@ async function handleAudioConn(conn) {
             for (let c = 0; c < ch; c++) {
               const idx = i * ch + c;
               const s = (s16 ? s16[idx] : dv.getInt16(aoff + idx * 2, true)) * (1 / 32768);
-              batchData[c][batchPos] = s;
+              batchData[c][3 + batchPos] = s;
               const a = s < 0 ? -s : s;
               if (a > peak) peak = a;
             }
@@ -1134,7 +1163,7 @@ async function handleAudioConn(conn) {
             for (let c = 0; c < ch; c++) {
               const idx = i * ch + c;
               const s = f32 ? f32[idx] : dv.getFloat32(aoff + idx * 4, true);
-              batchData[c][batchPos] = s;
+              batchData[c][3 + batchPos] = s;
               const a = s < 0 ? -s : s;
               if (a > peak) peak = a;
             }

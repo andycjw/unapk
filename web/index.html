@@ -318,12 +318,13 @@ const clearCache = params.get("clearcache") === "1";
 const tapl = params.get("tapl") || "";
 
 // ---- WebGL2 context + extensions ----
+const preserveDB = params.get("test") === "1" || !!profile.preserveDrawingBuffer;
 const gl = cv.getContext("webgl2", {
   alpha: false,
   antialias: !isMobileDevice,
   depth: true,
   stencil: true,
-  preserveDrawingBuffer: true,
+  preserveDrawingBuffer: preserveDB,
   powerPreference: "high-performance",
 });
 if (!gl) {
@@ -426,6 +427,18 @@ function glBindBuf(tgt, id) {
   }
   if (tgt === 0x8892) curAB = id; else curEB = id;
 }
+
+function readCanvasPixels() {
+  const t = document.createElement("canvas");
+  t.width = cv.width; t.height = cv.height;
+  const c = t.getContext("2d");
+  c.drawImage(cv, 0, 0);
+  const d = c.getImageData(0, 0, t.width, t.height).data;
+  let sum = 0, nz = 0;
+  for (let i = 0; i < d.length; i += 4) { const s = d[i]+d[i+1]+d[i+2]; sum += s; if (s > 24) nz++; }
+  return { w: cv.width, h: cv.height, nz, sum, total: d.length / 4 };
+}
+const pendingPixelResolvers = [];
 
 // Zero-alloc uniform upload plumbing: bufI32/bufF32 alias the GLES stream buffer
 // (rebound inside handleGlesConn whenever it regrows) so UNI vector/matrix ops can
@@ -681,6 +694,10 @@ function glDispatch(op, x, fv, pay, p, pl) {
         log(`[glops] ${rows.slice(0, 15).map(([d, n]) => `${n}=${(d / 300).toFixed(1)}`).join(" ")}`);
       }
       if (glStats.swaps === 1) hideBootOverlay();
+      if (pendingPixelResolvers.length) {
+        const snap = readCanvasPixels();
+        for (const r of pendingPixelResolvers.splice(0)) r(snap);
+      }
       return;
     default: {
       if (op < 84 || op > 102) return;
@@ -764,16 +781,34 @@ async function handleGlesConn(conn) {
       bufLen = need;
 
       const tDisp0 = performance.now();
+      // Frame-atomic dispatch: scan complete commands and dispatch only up to the
+      // last complete OP_SWAP, so an entire frame renders in one JS turn and the
+      // compositor never presents a half-drawn frame. The protocol has no
+      // synchronous-reply opcodes (guest glGetError/glReadPixels/glFinish &c are
+      // guest-local stubs; nothing ever reads back on vsock:5000), so buffering
+      // until SWAP cannot deadlock the guest — the host keeps reading regardless.
+      // Boot-phase uploads (before swap #1) and buffering beyond 4 MiB flush all
+      // complete commands to avoid unbounded growth on huge texture streams.
+      let scan = 0, lastSwapEnd = 0;
+      while (scan + 4 <= bufLen) {
+        const scanOp = buf[scan];
+        const scanHdr = 4 + ((buf[scan + 1] + buf[scan + 2]) << 2) + (buf[scan + 3] ? 4 : 0);
+        if (scan + scanHdr > bufLen) break;
+        const scanPl = buf[scan + 3] ? dv.getUint32(scan + scanHdr - 4, true) : 0;
+        const scanEnd = scan + scanHdr + scanPl;
+        if (scanEnd > bufLen) break;
+        scan = scanEnd;
+        if (scanOp === 83) lastSwapEnd = scanEnd;
+      }
+      const dispatchEnd = (glStats.swaps === 0 || bufLen >= 4 * 1024 * 1024) ? scan : lastSwapEnd;
       let off = 0;
-      while (off + 4 <= bufLen) {
+      while (off < dispatchEnd) {
         const op = buf[off];
         const nx = buf[off + 1];
         const nf = buf[off + 2];
         const hasPay = buf[off + 3];
         const hdrLen = 4 + ((nx + nf) << 2) + (hasPay ? 4 : 0);
-        if (off + hdrLen > bufLen) break;
         const pl = hasPay ? dv.getUint32(off + hdrLen - 4, true) : 0;
-        if (off + hdrLen + pl > bufLen) break;
 
         let p = off + 4;
         for (let i = 0; i < nx; i++) { x[i] = dv.getUint32(p, true); p += 4; }
@@ -1684,15 +1719,10 @@ window.__UNAPK = {
   back() { sendInput(5); },
   dump() { sendInput(6); },
   setPaused(p) { syncBackgroundState(!!p); },
-  pixels() {
-    const t = document.createElement("canvas");
-    t.width = cv.width; t.height = cv.height;
-    const c = t.getContext("2d");
-    c.drawImage(cv, 0, 0);
-    const d = c.getImageData(0, 0, t.width, t.height).data;
-    let sum = 0, nz = 0;
-    for (let i = 0; i < d.length; i += 4) { const s = d[i]+d[i+1]+d[i+2]; sum += s; if (s > 24) nz++; }
-    return { w: cv.width, h: cv.height, nz, sum, total: d.length / 4 };
+  pixels() { return readCanvasPixels(); },
+  pixelsAsync() {
+    if (preserveDB) return Promise.resolve(readCanvasPixels());
+    return new Promise((resolve) => pendingPixelResolvers.push(resolve));
   },
   logs(n = 40) { return logLines.slice(-n); },
   sync: async () => false,

@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { createWvRewriter, isPrivateHostname } from "./wv_shim.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -328,6 +329,11 @@ function resolveStatic(urlPath) {
     return path.join(__dirname, "index.html");
   }
   if (urlPath === "/sw.js") return path.join(__dirname, "sw.js");
+  if (urlPath !== "/server.mjs" && /^\/[\w-]+\.mjs$/.test(urlPath)) {
+    const full = path.join(__dirname, urlPath.slice(1));
+    if (full.startsWith(__dirname + path.sep) && fs.existsSync(full)) return full;
+    return null;
+  }
   if (urlPath === "/profile.json") return PROFILE_JSON;
   if (urlPath.startsWith("/unkernel/")) {
     const rel = path.normalize(urlPath.slice("/unkernel/".length)).replace(/^(\.\.[/\\])+/, "");
@@ -361,23 +367,6 @@ function fileVer(p) {
 // Restricts HTTP(S) targets to profile.hosts + profile.webviewHosts (no SSRF /
 // open proxy) and rewrites subresource URLs so the iframe can stay sandboxed
 // without allow-same-origin.
-function isPrivateHostname(host) {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
-  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
-    return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-  }
-  return false;
-}
-
 function resolveWvFetchTarget(rawUrl) {
   let uu;
   try { uu = new URL(rawUrl); } catch { return null; }
@@ -398,63 +387,7 @@ function resolveWvFetchTarget(rawUrl) {
   return { logicalUrl: uu.href, fetchUrl };
 }
 
-function rewriteWvUrl(raw, baseUrl) {
-  const v = String(raw || "").trim();
-  if (!v || v.startsWith("#") || /^(data:|blob:|javascript:|mailto:|tel:|uniwebview:|\/wv\?)/i.test(v)) return null;
-  try {
-    const abs = new URL(v, baseUrl);
-    if (abs.protocol === "file:" && abs.href.startsWith("file:///android_asset/")) {
-      return "/wv?u=" + encodeURIComponent(abs.href);
-    }
-    if ((abs.protocol === "http:" || abs.protocol === "https:") && WV_ALLOW_HOSTS.has(abs.hostname.toLowerCase())) {
-      return "/wv?u=" + encodeURIComponent(abs.href);
-    }
-  } catch {}
-  return null;
-}
-
-function injectWvHtml(html, baseUrl) {
-  let doc = String(html || "");
-  // Rewrite subresource URLs (src/poster, <link href>, CSS url(...)) through /wv
-  // so assets load inside a sandboxed (opaque-origin) iframe without <base>.
-  doc = doc.replace(/\b(src|poster)=(['"])([^'"]+)\2/gi, (m0, attr, q, u) => {
-    const r = rewriteWvUrl(u, baseUrl);
-    return r ? `${attr}=${q}${r}${q}` : m0;
-  });
-  doc = doc.replace(/<link\b[^>]*>/gi, (tag) =>
-    tag.replace(/\bhref=(['"])([^'"]+)\1/i, (m0, q, u) => {
-      const r = rewriteWvUrl(u, baseUrl);
-      return r ? `href=${q}${r}${q}` : m0;
-    })
-  );
-  doc = doc.replace(/url\(\s*(['"]?)([^)'"\s]+)\1\s*\)/gi, (m0, q, u) => {
-    const r = rewriteWvUrl(u, baseUrl);
-    return r ? `url(${q}${r}${q})` : m0;
-  });
-  const baseJson = JSON.stringify(String(baseUrl || "")).replace(/</g, "\\u003c");
-  const inj =
-    `<style>html{scrollbar-width:none}::-webkit-scrollbar{width:0;height:0;display:none}</style>` +
-    `<script>(function(){var B=${baseJson};` +
-    `document.addEventListener("click",function(e){` +
-    `var a=e.target&&e.target.closest?e.target.closest("a"):null;if(!a)return;` +
-    `var h=a.getAttribute("href")||"";if(!h||h.charAt(0)==="#")return;` +
-    `if(/^uniwebview:/i.test(h)){e.preventDefault();parent.postMessage({unapkWv:"scheme",url:h},"*");return;}` +
-    `var u=h;try{u=B?new URL(h,B).href:a.href;}catch(_){u=a.href||h;}` +
-    `if(u){e.preventDefault();parent.postMessage({unapkWv:"nav",url:u},"*");}` +
-    `},true);` +
-    `window.addEventListener("message",function(e){` +
-    `if(e.source!==parent||!e.data||!e.data.unapkWvCmd)return;var d=e.data;` +
-    `if(d.unapkWvCmd==="eval"||d.unapkWvCmd==="addjs"){` +
-    `var out="",code="0";try{var r=(0,eval)(d.js||"");out=r==null?"":String(r);}catch(err){code="-1";out=String(err);}` +
-    `parent.postMessage({unapkWv:"jsres",op:d.unapkWvCmd,id:d.id||"",code:code,out:out},"*");` +
-    `}else if(d.unapkWvCmd==="reload"){location.reload();}` +
-    `else if(d.unapkWvCmd==="stop"){window.stop();}` +
-    `else if(d.unapkWvCmd==="goback"){history.back();}` +
-    `else if(d.unapkWvCmd==="gofwd"){history.forward();}` +
-    `else if(d.unapkWvCmd==="scroll"){window.scrollTo(d.x|0,d.y|0);}` +
-    `});})();</scr` + `ipt>`;
-  return /<head[^>]*>/i.test(doc) ? doc.replace(/<head[^>]*>/i, (m0) => m0 + inj) : inj + doc;
-}
+const { rewriteWvUrl, injectWvHtml } = createWvRewriter(WV_ALLOW_HOSTS, "/wv?u=");
 
 async function handleWvProxy(req, res) {
   const WVHDR = {

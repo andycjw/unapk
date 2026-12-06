@@ -82,11 +82,9 @@ function runSyntaxChecks() {
 
   try {
     const html = fs.readFileSync(path.join(ROOT, "web/index.html"), "utf8");
-    const m = html.match(/<script type="module">([\s\S]*?)<\/script>/);
-    if (!m) throw new Error("missing <script type=\"module\">");
-    new Function(m[1].replace(/^\s*import\b.*$/gm, "").replace(/\bawait\b/g, ""));
-    check(true, "syntax: web/index.html module script");
-    check(html.includes('fr.setAttribute("sandbox", "allow-scripts allow-forms")'), "security: webview iframe sandboxed");
+    check(/<script type="module" src="\.\/app\.mjs"><\/script>/.test(html), "syntax: web/index.html loads app.mjs module");
+    const overlays = fs.readFileSync(path.join(ROOT, "web/overlays.mjs"), "utf8");
+    check(overlays.includes('fr.setAttribute("sandbox", "allow-scripts allow-forms")'), "security: webview iframe sandboxed");
   } catch (e) {
     check(false, "syntax: web/index.html", String(e));
   }

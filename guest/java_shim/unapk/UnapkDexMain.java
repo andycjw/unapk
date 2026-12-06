@@ -113,8 +113,8 @@ public final class UnapkDexMain {
         float[] evFloat = new float[2];
         boolean paused = false;
         long swaps = 0;
-        double periodNs = (targetFps > 0) ? (1e9 / targetFps) : 0.0;
-        double nextNs = 0.0;
+        long periodNs = (targetFps > 0) ? (1000000000L / targetFps) : 0L;
+        long spinNs = envInt("UNAPK_SPIN_MS", 2) * 1000000L;
 
         for (int frame = 0; ; frame++) {
             Handler.drainAll();
@@ -160,7 +160,7 @@ public final class UnapkDexMain {
             }
 
             if (paused) {
-                nextNs = 0.0;
+                NativeBridge.paceFrame(0, 0); // drop the pacing anchor while paused
                 Thread.sleep(30);
                 continue;
             }
@@ -173,17 +173,7 @@ public final class UnapkDexMain {
                 NativeBridge.sendJson("{\"t\":\"stats\",\"frame\":" + frame + ",\"swaps\":" + swaps + ",\"gtype\":1}");
             }
 
-            if (periodNs > 0.0) {
-                double now = System.nanoTime();
-                if (nextNs <= 0.0 || now - nextNs > periodNs * 1.5) nextNs = now + periodNs;
-                else nextNs += periodNs;
-                double waitNs = nextNs - now;
-                if (waitNs > 100000.0) {
-                    long ms = (long) (waitNs / 1e6);
-                    int ns = (int) (waitNs - ms * 1e6);
-                    Thread.sleep(ms, ns);
-                }
-            }
+            NativeBridge.paceFrame(periodNs, spinNs);
         }
     }
 }

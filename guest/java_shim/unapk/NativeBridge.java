@@ -15,6 +15,8 @@ public final class NativeBridge {
                                                    int width, int height, int format, int type, byte[] data);
     public static native byte[] decodePng(byte[] pngBytes, int[] outWH, boolean boundsOnly);
 
+    public static native void paceFrame(long periodNs, long spinNs);
+
     public static native void startInput();
     public static native boolean pollInput(int[] outInt, float[] outFloat);
     public static native void sendJson(String json);

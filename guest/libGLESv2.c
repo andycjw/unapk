@@ -180,6 +180,7 @@ enum {
     OP_UNI_1FV = 96, OP_UNI_2FV = 97, OP_UNI_3FV = 98, OP_UNI_4FV = 99,
     OP_UNI_MAT2 = 100, OP_UNI_MAT3 = 101, OP_UNI_MAT4 = 102,
     OP_DRAW_ELEMS_INST = 103, OP_DRAW_ARRAYS_INST = 104, OP_VERTEX_ATTRIB_DIVISOR = 105,
+    OP_UPLOAD_ATTRIB = 106,
 };
 
 /* Guest-side GL state cache to suppress redundant per-draw calls before vsock */
@@ -1021,6 +1022,16 @@ void glEnableVertexAttribArray(uint32_t idx) { emit_x1(OP_ENABLE_VAA, idx); }
 void glDisableVertexAttribArray(uint32_t idx) { emit_x1(OP_DISABLE_VAA, idx); }
 void glVertexAttribPointer(uint32_t idx, int32_t sz, uint32_t ty, uint8_t norm, int32_t stride, const void *ptr) {
     emit_x6(OP_VERTEX_ATTRIB_PTR, idx, (uint32_t)sz, ty, norm, (uint32_t)stride, (uint32_t)(uintptr_t)ptr);
+}
+
+/* Coalesced bind-buffer + buffer-data + vertex-attrib-pointer upload for client-memory
+ * arrays: one lock acquisition and one stream packet instead of three. Keeps the
+ * array-binding cache coherent so a redundant BIND_BUF is still suppressed afterwards. */
+void unapk_gles_upload_attrib(uint32_t vbo, uint32_t loc, int32_t size, uint32_t type, uint8_t norm, int32_t stride, ssize_t total, const void *data, uint32_t usage) {
+    st_ab = vbo;
+    uint32_t plen = (data && total > 0) ? (uint32_t)total : 0;
+    uint32_t x[7] = {vbo, loc, (uint32_t)size, type, (uint32_t)norm, (uint32_t)stride, usage};
+    emit_op(OP_UPLOAD_ATTRIB, 7, x, 0, NULL, data, plen, 0);
 }
 
 void glDrawElements(uint32_t m, int32_t c, uint32_t t, const void *idx) {

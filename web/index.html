@@ -360,7 +360,7 @@ const glStats = { calls: 0, draws: 0, drawsFb0: 0, swaps: 0, progsOk: 0, progsFa
 const gldbg = params.get("gldbg") === "1";
 const opHist = new Uint32Array(128), opPrev = new Uint32Array(128);
 let opSwapN = 0;
-const opNames = { 23: "BIND_TEX", 24: "ACTIVE_TEX", 25: "BIND_BUF", 26: "BUF_DATA", 27: "BUF_SUB", 28: "EN_VAA", 29: "DIS_VAA", 30: "VAPTR", 31: "DRAW_E", 32: "DRAW_A", 33: "TEX_IMG", 34: "TEX_SUB", 39: "TEXP_I", 40: "TEXP_F", 44: "CLEAR", 48: "VIEWPORT", 50: "ENABLE", 51: "DISABLE", 55: "BLENDF", 73: "BIND_FB", 79: "BIND_VAO", 83: "SWAP", 103: "DRAW_EI", 104: "DRAW_AI", 105: "VADIV" };
+const opNames = { 23: "BIND_TEX", 24: "ACTIVE_TEX", 25: "BIND_BUF", 26: "BUF_DATA", 27: "BUF_SUB", 28: "EN_VAA", 29: "DIS_VAA", 30: "VAPTR", 31: "DRAW_E", 32: "DRAW_A", 33: "TEX_IMG", 34: "TEX_SUB", 39: "TEXP_I", 40: "TEXP_F", 44: "CLEAR", 48: "VIEWPORT", 50: "ENABLE", 51: "DISABLE", 55: "BLENDF", 73: "BIND_FB", 79: "BIND_VAO", 83: "SWAP", 103: "DRAW_EI", 104: "DRAW_AI", 105: "VADIV", 106: "UPL_ATTR" };
 const netStats = { conns: 0, tls443: 0, http80: 0, uwr9500: 0, txBytes: 0, rxBytes: 0 };
 const audioStats = { connected: false, chunks: 0, nonZeroChunks: 0, bytes: 0, sampleRate: 0, channels: 0, bits: 0, peakAmp: 0, muted: false, acState: "init" };
 const state = {
@@ -561,6 +561,17 @@ function glDispatch(op, x, fv, pay, p, pl) {
     case 29: gl.disableVertexAttribArray(x[0]); return; // DISABLE_VAA
     case 30: gl.vertexAttribPointer(x[0], x[1] | 0, x[2], !!x[3], x[4] | 0, x[5]); return; // VERTEX_ATTRIB_PTR
     case 105: gl.vertexAttribDivisor(x[0], x[1]); return; // VERTEX_ATTRIB_DIVISOR
+    case 106: { // UPLOAD_ATTRIB: bind + bufferData + vertexAttribPointer in one packet
+      glBindBuf(0x8892, x[0]);
+      gl.bufferData(gl.ARRAY_BUFFER, pay, x[6]);
+      gl.vertexAttribPointer(x[1], x[2] | 0, x[3], !!x[4], x[5] | 0, 0);
+      if (bufShadow.has(x[0]) && pay.byteLength) {
+        const copy = new Uint8Array(pay.byteLength);
+        copy.set(pay);
+        bufShadow.set(x[0], copy);
+      }
+      return;
+    }
     case 31: case 32: case 103: case 104: { // DRAW_ELEMS / DRAW_ARRAYS (+ instanced)
       glStats.draws++;
       if (curFb === 0) glStats.drawsFb0++;

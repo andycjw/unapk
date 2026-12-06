@@ -183,7 +183,35 @@ typedef pthread_mutex_t host_mutex_t;
 #define HOST_MTX_LOCK(m)   pthread_mutex_lock(&(m))
 #define HOST_MTX_UNLOCK(m) pthread_mutex_unlock(&(m))
 
-static inline int host_pin_to_allowed_top(int from_top) { (void)from_top; return -1; }
+extern int sched_getaffinity(int pid, size_t cpusetsize, void *mask);
+extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
+
+static uint32_t g_host_allowed_mask[4] = {0, 0, 0, 0};
+
+/* Pin calling thread to the n-th allowed CPU from the top (0 = highest CPU,
+ * avoiding CPU 0 which handles kernel/virtio/timer IRQs; 1 = second-highest). */
+static inline int host_pin_to_allowed_top(int from_top) {
+    uint32_t m[4] = {
+        g_host_allowed_mask[0], g_host_allowed_mask[1],
+        g_host_allowed_mask[2], g_host_allowed_mask[3]
+    };
+    if (!(m[0] | m[1] | m[2] | m[3])) {
+        if (sched_getaffinity(0, sizeof(m), m) != 0) return -1;
+        memcpy(g_host_allowed_mask, m, sizeof(m));
+    }
+    int cpus[128], ncpus = 0;
+    for (int cpu = 0; cpu < 128; cpu++) {
+        if (m[cpu >> 5] & (1u << (cpu & 31))) cpus[ncpus++] = cpu;
+    }
+    if (ncpus <= 0) return -1;
+    int idx = ncpus - 1 - from_top;
+    if (idx < 0) idx = 0;
+    int target = cpus[idx];
+    uint32_t one[4] = {0, 0, 0, 0};
+    one[target >> 5] = (1u << (target & 31));
+    sched_setaffinity(0, sizeof(one), one);
+    return target;
+}
 
 #endif /* HOST_BIONIC_NOSTDLIB */
 

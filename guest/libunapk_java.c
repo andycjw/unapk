@@ -103,6 +103,7 @@ extern void glViewport(int32_t x, int32_t y, int32_t w, int32_t h);
 /* ---- NIO Buffer extraction helper ---- */
 static jclass g_cls_buf = NULL, g_cls_bb = NULL, g_cls_fb = NULL, g_cls_sb = NULL, g_cls_ib = NULL;
 static jmethodID g_m_pos = NULL, g_m_hasArr = NULL, g_m_arr = NULL, g_m_arrOff = NULL;
+static jfieldID g_f_pos = NULL;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
@@ -119,6 +120,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_m_hasArr = (*env)->GetMethodID(env, g_cls_buf, "hasArray", "()Z");
         g_m_arr    = (*env)->GetMethodID(env, g_cls_buf, "array", "()Ljava/lang/Object;");
         g_m_arrOff = (*env)->GetMethodID(env, g_cls_buf, "arrayOffset", "()I");
+        /* Direct field read avoids a C1-dispatched position() call per draw;
+         * falls back to the method below if the JVM hides the field. */
+        g_f_pos    = (*env)->GetFieldID(env, g_cls_buf, "position", "I");
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
     return JNI_VERSION_1_6;
 }
@@ -133,18 +138,30 @@ typedef struct {
 static int lock_nio_buffer(JNIEnv *env, jobject buf, BufLock *out) {
     memset(out, 0, sizeof(*out));
     if (!buf || !g_cls_buf) return 1;
+    /* GetDirectBufferAddress + GetIntField are VM-internal fast paths with no
+     * C1-compiled Java dispatch. GetDirectBufferAddress returns the base address
+     * (HotSpot never honours position — JDK-4907213), so nonzero positions still
+     * need element-size scaling via the rare slow chain below. Game buffers are
+     * virtually always flip()ed to position 0 before upload, making the hot path
+     * exactly two JNI fastcalls with zero IsInstanceOf/CallIntMethod roundtrips. */
+    void *dir = (*env)->GetDirectBufferAddress(env, buf);
+    jint pos = g_f_pos ? (*env)->GetIntField(env, buf, g_f_pos)
+                       : (*env)->CallIntMethod(env, buf, g_m_pos);
+    if (dir) {
+        if (!pos) { out->ptr = dir; return 1; }
+        int esz = 1;
+        if ((*env)->IsInstanceOf(env, buf, g_cls_fb))      esz = 4;
+        else if ((*env)->IsInstanceOf(env, buf, g_cls_ib)) esz = 4;
+        else if ((*env)->IsInstanceOf(env, buf, g_cls_sb)) esz = 2;
+        out->ptr = (const uint8_t *)dir + (size_t)pos * (size_t)esz;
+        return 1;
+    }
     int esz = 1, kind = 1;
     if ((*env)->IsInstanceOf(env, buf, g_cls_fb))      { esz = 4; kind = 4; }
     else if ((*env)->IsInstanceOf(env, buf, g_cls_ib)) { esz = 4; kind = 3; }
     else if ((*env)->IsInstanceOf(env, buf, g_cls_sb)) { esz = 2; kind = 2; }
     else if ((*env)->IsInstanceOf(env, buf, g_cls_bb)) { esz = 1; kind = 1; }
 
-    jint pos = (*env)->CallIntMethod(env, buf, g_m_pos);
-    void *dir = (*env)->GetDirectBufferAddress(env, buf);
-    if (dir) {
-        out->ptr = (const uint8_t *)dir + (size_t)pos * (size_t)esz;
-        return 1;
-    }
     if ((*env)->CallBooleanMethod(env, buf, g_m_hasArr)) {
         jarray arr = (jarray)(*env)->CallObjectMethod(env, buf, g_m_arr);
         jint aoff = (*env)->CallIntMethod(env, buf, g_m_arrOff);
@@ -559,6 +576,20 @@ Java_unapk_NativeBridge_pollInput(JNIEnv *e, jclass c, jintArray outInt, jfloatA
     return JNI_TRUE;
 }
 
+static uint64_t g_dex_next_ns = 0;
+static int g_dex_render_pinned = 0;
+
+JNIEXPORT void JNICALL
+Java_unapk_NativeBridge_paceFrame(JNIEnv *e, jclass c, jlong periodNs, jlong spinNs) {
+    (void)e; (void)c;
+    if (!g_dex_render_pinned) {
+        g_dex_render_pinned = 1;
+        host_pin_to_allowed_top(0);
+    }
+    if (periodNs <= 0) { g_dex_next_ns = 0; return; }
+    host_pace_frame(&g_dex_next_ns, (uint64_t)periodNs, (uint64_t)spinNs);
+}
+
 JNIEXPORT void JNICALL
 Java_unapk_NativeBridge_sendJson(JNIEnv *e, jclass c, jstring msg) {
     (void)c;
@@ -620,6 +651,7 @@ static long ogg_mem_tell(void *ds) { return (long)((MemReader *)ds)->pos; }
 
 static void *mixer_thread_fn(void *arg) {
     (void)arg;
+    host_pin_to_allowed_top(1);
     const char *en = getenv("UNAPK_AUDIO_VSOCK");
     if (!en || en[0] != '1') return NULL;
     int fd = host_vsock_connect(HOST_AUDIO_VSOCK_PORT);

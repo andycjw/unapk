@@ -115,6 +115,7 @@ static void (*p_glDepthFunc)(uint32_t);
 static void (*p_glFrontFace)(uint32_t);
 static void (*p_glLineWidth)(float);
 static void (*p_glFinish)(void);
+static void (*p_unapk_gles_upload_attrib)(uint32_t, uint32_t, int32_t, uint32_t, uint8_t, int32_t, ssize_t, const void *, uint32_t);
 
 /* Fixed-function shader & VBOs */
 #define MAX_TEX_UNITS 4
@@ -262,6 +263,7 @@ static void ensure_gles2(void) {
     LOAD(glGetIntegerv); LOAD(glReadPixels); LOAD(glPixelStorei);
     LOAD(glColorMask); LOAD(glDepthMask); LOAD(glDepthFunc);
     LOAD(glFrontFace); LOAD(glLineWidth); LOAD(glFinish);
+    LOAD(unapk_gles_upload_attrib); /* optional fast path: NULL on older libGLESv2 */
 #undef LOAD
 
     static const char *VS =
@@ -501,6 +503,14 @@ static void upload_client_arr(uint32_t vbo, uint32_t loc, const ClientArr *a, ui
             memcpy(out + i * elem, base + i * stride, elem);
         }
         src = g_pack_buf;
+    }
+    if (p_unapk_gles_upload_attrib) {
+        /* One emulated crossing instead of three — critical under qemu-arm double
+         * translation (armeabi-v7a): bind+upload+pointer as a single stream packet. */
+        p_unapk_gles_upload_attrib(vbo, loc, a->size, a->type, norm, 0, (ssize_t)total, src, GL_STREAM_DRAW);
+        g_bound_ab = vbo;
+        set_attrib(loc, 1);
+        return;
     }
     bind_ab(vbo);
     p_glBufferData(GL_ARRAY_BUFFER, (ssize_t)total, src, GL_STREAM_DRAW);

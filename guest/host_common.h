@@ -60,8 +60,6 @@ extern int pthread_mutex_init(void *m, const void *attr);
 extern int pthread_mutex_lock(void *m);
 extern int pthread_mutex_unlock(void *m);
 extern int pthread_create(pthread_t *thr, const void *attr, void *(*fn)(void *), void *arg);
-extern int sched_getaffinity(int pid, size_t cpusetsize, void *mask);
-extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
 extern void _exit(int status) __attribute__((noreturn));
 
 /* libEGL.so */
@@ -84,6 +82,7 @@ extern void unapk_egl_stats(uint64_t *swaps);
 #define HOST_MTX_UNLOCK(m) pthread_mutex_unlock((m))
 
 /* Dual-architecture Bionic CRT entry point (ARM64 + ARM32 PIE) */
+#ifndef HOST_NO_CRT
 int main(int argc, char **argv, char **envp);
 #if defined(__aarch64__)
 __asm__(
@@ -122,33 +121,7 @@ __asm__(
     "  .word main - (2b + 8)\n"
 );
 #endif
-
-static uint32_t g_host_allowed_mask[4] = {0, 0, 0, 0};
-
-/* Pin calling thread to the n-th allowed CPU from the top (0 = highest CPU,
- * avoiding CPU 0 which handles kernel/virtio/timer IRQs; 1 = second-highest). */
-static int host_pin_to_allowed_top(int from_top) {
-    uint32_t m[4] = {
-        g_host_allowed_mask[0], g_host_allowed_mask[1],
-        g_host_allowed_mask[2], g_host_allowed_mask[3]
-    };
-    if (!(m[0] | m[1] | m[2] | m[3])) {
-        if (sched_getaffinity(0, sizeof(m), m) != 0) return -1;
-        memcpy(g_host_allowed_mask, m, sizeof(m));
-    }
-    int cpus[128], ncpus = 0;
-    for (int cpu = 0; cpu < 128; cpu++) {
-        if (m[cpu >> 5] & (1u << (cpu & 31))) cpus[ncpus++] = cpu;
-    }
-    if (ncpus <= 0) return -1;
-    int idx = ncpus - 1 - from_top;
-    if (idx < 0) idx = 0;
-    int target = cpus[idx];
-    uint32_t one[4] = {0, 0, 0, 0};
-    one[target >> 5] = (1u << (target & 31));
-    sched_setaffinity(0, sizeof(one), one);
-    return target;
-}
+#endif /* HOST_NO_CRT */
 
 static void host_mkdirs_p(const char *path) {
     char tmp[512];
@@ -183,6 +156,8 @@ typedef pthread_mutex_t host_mutex_t;
 #define HOST_MTX_LOCK(m)   pthread_mutex_lock(&(m))
 #define HOST_MTX_UNLOCK(m) pthread_mutex_unlock(&(m))
 
+#endif /* HOST_BIONIC_NOSTDLIB */
+
 extern int sched_getaffinity(int pid, size_t cpusetsize, void *mask);
 extern int sched_setaffinity(int pid, size_t cpusetsize, const void *mask);
 
@@ -213,7 +188,63 @@ static inline int host_pin_to_allowed_top(int from_top) {
     return target;
 }
 
-#endif /* HOST_BIONIC_NOSTDLIB */
+#ifdef HOST_BIONIC_NOSTDLIB
+extern long sysconf(int name);
+extern int getpid(void);
+extern char *strstr(const char *h, const char *n);
+struct host_bionic_dirent {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[256];
+};
+extern void *opendir(const char *name);
+extern struct host_bionic_dirent *readdir(void *dirp);
+extern int closedir(void *dirp);
+
+static unsigned long g_host_wide_mask = 0;
+static int g_host_main_cpu = -1;
+
+/* UnityMain-style main threads are pinned to one cpu for JIT-cache locality, but
+ * threads spawned afterwards inherit that mask and then contend with the main
+ * thread on the same vCPU. Sweep any task still masked to the main cpu back to
+ * the process-wide mask. Threads that deliberately self-pin elsewhere don't
+ * match, so they're left alone. */
+static inline void host_unpin_inherited_maincpu(void) {
+    /* no-op when the wide mask is a single cpu (nothing to spread onto) */
+    if (g_host_main_cpu < 0 || !(g_host_wide_mask & (g_host_wide_mask - 1))) return;
+    void *d = opendir("/proc/self/task");
+    if (!d) return;
+    int main_tid = getpid();
+    struct host_bionic_dirent *de;
+    char path[80], buf[4096];
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        long tid = strtol(de->d_name, NULL, 10);
+        if (tid == main_tid) continue;
+        snprintf(path, sizeof(path), "/proc/self/task/%s/status", de->d_name);
+        int fd = open(path, 0);
+        if (fd < 0) continue;
+        int n = (int)read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        const char *cp = strstr(buf, "Cpus_allowed_list:");
+        if (!cp) continue;
+        cp += 18;
+        while (*cp == ' ' || *cp == '\t') cp++;
+        char *end = NULL;
+        long cpn = strtol(cp, &end, 10);
+        if (end == cp || (*end != '\n' && *end != '\r' && *end != 0)) continue;
+        if (cpn != g_host_main_cpu) continue;
+        sched_setaffinity((int)tid, sizeof(g_host_wide_mask), &g_host_wide_mask);
+        dprintf(2, "[affinity] unpinned tid=%ld (was cpu%d-only)\n", tid, g_host_main_cpu);
+    }
+    closedir(d);
+}
+
+#endif /* HOST_BIONIC_NOSTDLIB (dir-walking extras) */
 
 /* ---- Monotonic clock & sleep ---- */
 static inline double host_now_ms(void) {
@@ -313,10 +344,16 @@ static int host_vsock_connect(uint32_t port) {
 }
 
 /* ---- Live vsock:5002 input/control channel ---- */
+/* Payload bytes beyond the x/y floats (text commits, key strings, pointer ids)
+ * are captured into text[]; HOST_IN_TEXT_CAP is compile-time tunable per host. */
+#ifndef HOST_IN_TEXT_CAP
+#define HOST_IN_TEXT_CAP 32
+#endif
 typedef struct {
     int32_t kind;
     float x, y;
     int32_t pid;
+    char text[HOST_IN_TEXT_CAP];
 } HostInEvt;
 
 #define HOST_IN_CAP 256
@@ -351,13 +388,13 @@ static int host_read_input_evt(int fd, HostInEvt *ev) {
     memcpy(&ev->x, hdr + 1, 4);
     memcpy(&ev->y, hdr + 5, 4);
     ev->pid = 0;
+    ev->text[0] = 0;
     uint16_t slen = (uint16_t)(hdr[9] | (hdr[10] << 8));
     if (slen > 0) {
-        char tbuf[32];
-        uint16_t keep = (slen < sizeof(tbuf) - 1) ? slen : (uint16_t)(sizeof(tbuf) - 1);
-        if (host_read_exact(fd, tbuf, keep) != 0) return -1;
-        tbuf[keep] = 0;
-        ev->pid = (int32_t)strtol(tbuf, NULL, 10);
+        uint16_t keep = (slen < sizeof(ev->text) - 1) ? slen : (uint16_t)(sizeof(ev->text) - 1);
+        if (host_read_exact(fd, ev->text, keep) != 0) return -1;
+        ev->text[keep] = 0;
+        ev->pid = (int32_t)strtol(ev->text, NULL, 10);
         uint16_t rem = slen - keep;
         while (rem > 0) {
             uint8_t sink[64];
@@ -427,15 +464,41 @@ static void host_input_send_line(const char *s, size_t len) {
 }
 
 static void host_input_send_json(const char *fmt, ...) {
-    if (g_host_in_fd < 0) return;
-    char buf[512];
-    va_list ap;
+    int fd = g_host_in_fd;
+    if (fd < 0) return;
+    va_list ap, ap2;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (n <= 0) return;
-    if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
-    host_input_send_line(buf, (size_t)n);
+    if (n <= 0) { va_end(ap2); return; }
+    char *buf = malloc((size_t)n + 2);
+    if (!buf) { va_end(ap2); return; }
+    vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    HOST_MTX_LOCK(g_host_tx_mtx);
+    if (g_host_in_fd >= 0) {
+        buf[n] = '\n';
+        host_write_exact(fd, buf, (size_t)n + 1);
+    }
+    HOST_MTX_UNLOCK(g_host_tx_mtx);
+    free(buf);
+}
+
+/* Escape a string for embedding inside a JSON string literal (no surrounding quotes). */
+static inline void json_escape_str(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t o = 0;
+    if (!src) { dst[0] = 0; return; }
+    for (size_t i = 0; src[i] && o + 2 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = (char)c; }
+        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
+        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
+        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
+        else if (c >= 0x20) { dst[o++] = (char)c; }
+    }
+    dst[o] = 0;
 }
 
 /* ---- Audio vsock:5003 12-byte PCM packet framing ---- */

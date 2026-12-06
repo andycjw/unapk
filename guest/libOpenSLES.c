@@ -1,15 +1,6 @@
-#include <stddef.h>
-
-typedef unsigned char uint8_t;
-typedef signed short int16_t;
-typedef unsigned short uint16_t;
-typedef int int32_t;
-typedef unsigned int uint32_t;
-typedef unsigned long uint64_t;
-typedef long ssize_t;
-typedef long pthread_t;
-
-struct timespec { long tv_sec; long tv_nsec; };
+#define HOST_BIONIC_NOSTDLIB 1
+#define HOST_NO_CRT 1
+#include "host_common.h"
 
 extern void *malloc(size_t sz);
 extern void free(void *p);
@@ -271,21 +262,9 @@ static void open_audio_vsock(PlayerObj *pl) {
 
 static void *audio_pump_thread(void *arg) {
     PlayerObj *pl = (PlayerObj *)arg;
-    /* Pin audio pump to the second allowed cpu so UnityMain keeps its vCPU's JIT cache warm */
-    {
-        unsigned long allowed = 0;
-        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && allowed) {
-            int seen = -1;
-            for (int i = 0; i < 64; i++) {
-                if (!(allowed & (1UL << i))) continue;
-                if (++seen == 1) {
-                    unsigned long mask = 1UL << i;
-                    sched_setaffinity(0, sizeof(mask), &mask);
-                    break;
-                }
-            }
-        }
-    }
+    /* Pin audio pump to the second allowed cpu from the top so the render
+     * thread keeps its vCPU's JIT cache warm (shared helper, standard ordering) */
+    host_pin_to_allowed_top(1);
     open_audio_vsock(pl);
     uint64_t next_us = mono_us();
     uint64_t total_chunks = 0;

@@ -2,6 +2,10 @@
 
 Run unmodified **ARM64 & 32-bit ARM (`armeabi-v7a`) Unity, native NDK, and Java/GLES2 Android APKs/XAPKs** directly in Chrome — no Android VM, no cloud streaming, no game binary patches.
 
+https://github.com/user-attachments/assets/e903118e-6cac-4020-bbe4-891aa918c9c3
+
+**Not a full Android VM.** `unapk` never boots an Android OS image — there is no `system.img` to download, no framework startup to sit through. It reimplements exactly enough of the Android runtime contract for each game engine, so games boot in about a second and run at locked **60 fps** in a single browser tab, saving straight into IndexedDB. The tradeoff is deliberate: engine-specific host shims in exchange for the speed a virtualized OS can't reach in a browser.
+
 `unapk` layers a thin Android compatibility runtime (Bionic/JNI/GLES/OpenSL ES for ARM64 native apps, user-mode `qemu-arm` + 32-bit Bionic for legacy `armeabi-v7a` native apps, or Alpine OpenJDK 8 + `android.*` JNI shims for Java/DEX games) on top of [**unkernel**](https://github.com/pithings/unkernel) (real ARM64 Linux 7.3.4 in WebAssembly + `kwemu` dynamic JIT). Graphics (OpenGL ES 1.1, 2.0, and 3.0) stream to WebGL2, audio streams to the Web Audio API, multi-touch/keyboard/dialogs/video overlays stream over `AF_VSOCK`, and `/data` saves persist across reloads in browser IndexedDB.
 
 ### Verified Targets
